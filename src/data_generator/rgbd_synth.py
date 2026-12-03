@@ -2,29 +2,36 @@
 """
 rgbd_synth.py - synthetic multi-view RGB-D sequence generator (Python stdlib only).
 
-Scene: 8 x 8 x 3 m room with static props and a dynamic object floating in the
-centre (rotating/bobbing cube + three orbiting, pulsating, spinning spheres).
-All cameras are static and render the same timestamp t = frame / fps.
+Scenes live in scenes.py (--scene room | mannequin | street). All scenes share one rig:
+three fixed training cameras at azimuth 0/120/240 deg, 2.6 m from the centre, 1.6 m
+high, plus (in full/object mode) a held-out camera `cam3` that pans 30 -> 150 deg at
+2.6 m, 2.0 m high, over the sequence. Every camera renders the same timestamp
+t = frame / fps.
 
 Output (per camera i):
     out/cam{i}/rgb/000000.png      8-bit RGB
     out/cam{i}/depth/000000.png    16-bit z-depth in mm (0 = no surface)
-    out/cam{i}/mask/000000.png     8-bit, 255 where the dynamic object is visible
-    out/cam{i}/static_*.png        background plate without the object (full mode only)
-    out/cameras.json               intrinsics K, camera-to-world c2w, fps, conventions
+    out/cam{i}/mask/000000.png     8-bit, 255 where the dynamic part is visible
+    out/cam{i}/static_*.png        background plate without the dynamic part (fixed cameras)
+    out/cam3/poses.json            held-out camera pose per frame
+    out/cameras.json               intrinsics K, camera-to-world c2w, roles, fps, conventions
 
 Conventions: world z-up, metres, floor at z = 0. Cameras use OpenCV axes
 (x right, y down, z forward). Pixel (u, v) is sampled at (u + 0.5, v + 0.5).
 
 Usage:
-    python rgbd_synth.py                                  # full scene, 60 frames @ 15 fps, 1080p
-    python rgbd_synth.py --mode object                    # centre object only (black bg, depth 0)
-    python rgbd_synth.py --width 480 --height 270 --frames 15   # quick preview
+    python rgbd_synth.py                                  # room, 240 frames @ 30 fps, 960x540
+    python rgbd_synth.py --scene street                   # another scene
+    python rgbd_synth.py --mode object                    # dynamic part only (black bg, depth 0)
+    python rgbd_synth.py --mode static --rig orbit        # background only, seen from a spiral
+    python rgbd_synth.py --width 320 --height 180 --frames 15   # quick preview
     python rgbd_synth.py --video                          # also encode videos (needs ffmpeg on PATH)
 
-The static part is ray-cast once per camera; per frame only the pixels covered by
-the dynamic object's projected bounding boxes are ray-cast and z-composited on top.
-There are no shadows, so the cached background stays exact.
+For the fixed cameras, the static part is ray-cast once per camera; per frame only the
+pixels covered by the dynamic part's projected bounding boxes are ray-cast and
+z-composited on top. There are no shadows, so the cached background stays exact. The
+held-out camera moves, so it has no cached background: every one of its frames is a full
+ray-cast, which makes it the most expensive part of a render.
 """
 import argparse
 import json
@@ -39,241 +46,77 @@ import time
 import zlib
 from array import array
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from scenes import CENTER, EPS, INF, SCENES, cross, dot, norm, sub  # noqa: E402
+
 # ----------------------------------------------------------------------------- config
-# One entry per camera: (azimuth [deg], horizontal distance to object [m], height [m])
+# Shared by every scene.
+# Training cameras: (azimuth [deg], horizontal distance to CENTER [m], height [m])
 CAMERAS = [(0.0, 2.6, 1.6), (120.0, 2.6, 1.6), (240.0, 2.6, 1.6)]
+# Held-out camera: pans at constant speed from az0 to az1 over the sequence. Higher than
+# the training cameras, so it never coincides with one, and inside the static spiral's
+# height range (0.96-2.24 m).
+HELDOUT = {"az0": 30.0, "az1": 150.0, "dist": 2.6, "height": 2.0}
 HFOV_DEG = 70.0
-OBJECT_CENTER = (0.0, 0.0, 1.0)  # dynamic object centre, all cameras look at it
-LIGHT_POS = (0.6, -0.8, 2.8)
 AMBIENT, DIFFUSE = 0.35, 1.0
 DEPTH_SCALE = 1000.0  # depth png value per metre (-> mm)
 BAND = 16  # image rows per task for the static render
 
-INF = float("inf")
-EPS = 1e-6
-
-
-# ----------------------------------------------------------------------------- math
-def add(a, b):
-    return (a[0] + b[0], a[1] + b[1], a[2] + b[2])
-
-
-def sub(a, b):
-    return (a[0] - b[0], a[1] - b[1], a[2] - b[2])
-
-
-def dot(a, b):
-    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-
-
-def cross(a, b):
-    return (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
-
-
-def norm(a):
-    s = 1.0 / math.sqrt(dot(a, a))
-    return (a[0] * s, a[1] * s, a[2] * s)
-
-
-def rot(axis, ang):
-    """Rotation matrix (rows) for angle `ang` around `axis`, maps local -> world."""
-    x, y, z = norm(axis)
-    c, s = math.cos(ang), math.sin(ang)
-    k = 1.0 - c
-    return ((c + x * x * k, x * y * k - z * s, x * z * k + y * s),
-            (y * x * k + z * s, c + y * y * k, y * z * k - x * s),
-            (z * x * k - y * s, z * y * k + x * s, c + z * z * k))
-
-
-def mat_vec(R, v):
-    return (dot(R[0], v), dot(R[1], v), dot(R[2], v))
-
-
-def mat_t_vec(R, v):
-    return (R[0][0] * v[0] + R[1][0] * v[1] + R[2][0] * v[2],
-            R[0][1] * v[0] + R[1][1] * v[1] + R[2][1] * v[2],
-            R[0][2] * v[0] + R[1][2] * v[1] + R[2][2] * v[2])
-
-
-def hash01(i, j, k=0):
-    """Deterministic pseudo-random value in [0, 1] for an integer cell."""
-    h = (i * 73856093 ^ j * 19349663 ^ k * 83492791) & 0xFFFFFFFF
-    h = ((h ^ (h >> 15)) * 0x2C1B3C6D) & 0xFFFFFFFF
-    return ((h ^ (h >> 12)) & 0xFFFF) / 65535.0
-
-
-# ----------------------------------------------------------------------------- textures
-# signature: tex(p_world, q_local, n_local) -> albedo (r, g, b) in [0, 1]
-WALL_COLOURS = ((0.80, 0.55, 0.50), (0.55, 0.70, 0.82), (0.60, 0.78, 0.55), (0.85, 0.80, 0.55))
-CUBE_COLOURS = ((0.9, 0.2, 0.2), (0.2, 0.8, 0.8), (0.2, 0.8, 0.2),
-                (0.8, 0.2, 0.8), (0.2, 0.3, 0.9), (0.9, 0.8, 0.2))
-SPHERE_COLOURS = (((0.95, 0.35, 0.10), (0.95, 0.95, 0.90)),
-                  ((0.10, 0.60, 0.95), (0.95, 0.95, 0.90)),
-                  ((0.30, 0.85, 0.25), (0.15, 0.15, 0.20)))
-
-
-def tex_room(p, q, n):
-    x, y, z = p
-    if n[2] > 0.5:  # floor: 0.5 m checker tiles with per-tile variation
-        i, j = math.floor(x * 2.0), math.floor(y * 2.0)
-        s = (0.75 if (i + j) & 1 else 0.5) * (0.85 + 0.15 * hash01(i, j))
-        return (s, 0.85 * s, 0.65 * s)
-    if n[2] < -0.5:  # ceiling
-        return (0.85, 0.85, 0.82)
-    if z < 0.12:  # skirting board
-        return (0.25, 0.22, 0.20)
-    w = (0 if n[0] > 0 else 1) if abs(n[0]) > 0.5 else (2 if n[1] > 0 else 3)
-    u = y if abs(n[0]) > 0.5 else x
-    s = 0.7 + 0.3 * hash01(math.floor(u * 4.0), math.floor(z * 4.0), w)  # 25 cm tiles
-    c = WALL_COLOURS[w]
-    return (c[0] * s, c[1] * s, c[2] * s)
-
-
-def tex_checker(c1, c2, cell):
-    def tex(p, q, n):  # 2D checker on each box face (constant axis skipped)
-        k = sum(math.floor(qi / cell) for qi, ni in zip(q, n) if not ni)
-        return c1 if k & 1 else c2
-    return tex
-
-
-def tex_cube(p, q, n):
-    a = 0 if n[0] else (1 if n[1] else 2)
-    c = CUBE_COLOURS[2 * a + (n[a] > 0)]
-    k = sum(math.floor(qi * 8.0) for qi, ni in zip(q, n) if not ni)
-    s = 1.0 if k & 1 else 0.6
-    return (c[0] * s, c[1] * s, c[2] * s)
-
-
-def tex_beachball(c1, c2):
-    def tex(p, q, n):  # q = local unit direction
-        lon = math.floor((math.atan2(q[1], q[0]) / math.pi + 1.0) * 4.0)  # 8 segments
-        lat = math.floor((q[2] + 1.0) * 1.5)  # 3 bands
-        return c1 if (lon + lat) & 1 else c2
-    return tex
-
-
-# ----------------------------------------------------------------------------- primitives
-class Box:
-    """Box with half extents `half`, rotation R (local->world rows, None = axis aligned).
-    inside=True: the viewer is inside (room) -> far side is hit, normals point inward."""
-
-    def __init__(self, center, half, tex, R=None, inside=False):
-        self.c, self.h, self.tex, self.R, self.inside = center, half, tex, R, inside
-
-    def bounds(self):
-        if self.R is None:
-            e = self.h
-        else:
-            e = tuple(sum(abs(self.R[i][j]) * self.h[j] for j in range(3)) for i in range(3))
-        return sub(self.c, e), add(self.c, e)
-
-    def hit(self, o, d):
-        q = sub(o, self.c)
-        if self.R is not None:
-            q, d = mat_t_vec(self.R, q), mat_t_vec(self.R, d)
-        tn, tf = -INF, INF
-        for qi, di, hi in zip(q, d, self.h):
-            if di == 0.0:
-                if abs(qi) > hi:
-                    return INF
-                continue
-            t1, t2 = (-hi - qi) / di, (hi - qi) / di
-            if t1 > t2:
-                t1, t2 = t2, t1
-            if t1 > tn:
-                tn = t1
-            if t2 < tf:
-                tf = t2
-        if tn > tf:
-            return INF
-        t = tf if self.inside else tn
-        return t if t > EPS else INF
-
-    def surface(self, p):
-        q = sub(p, self.c)
-        if self.R is not None:
-            q = mat_t_vec(self.R, q)
-        a = max((0, 1, 2), key=lambda i: abs(q[i]) / self.h[i])
-        nl = [0.0, 0.0, 0.0]
-        nl[a] = (1.0 if q[a] > 0.0 else -1.0) * (-1.0 if self.inside else 1.0)
-        nl = tuple(nl)
-        n = nl if self.R is None else mat_vec(self.R, nl)
-        return n, self.tex(p, q, nl)
-
-
-class Sphere:
-    def __init__(self, center, radius, tex, R=None):
-        self.c, self.r, self.tex, self.R = center, radius, tex, R
-
-    def bounds(self):
-        e = (self.r, self.r, self.r)
-        return sub(self.c, e), add(self.c, e)
-
-    def hit(self, o, d):
-        ox, oy, oz = o[0] - self.c[0], o[1] - self.c[1], o[2] - self.c[2]
-        a = d[0] * d[0] + d[1] * d[1] + d[2] * d[2]
-        b = ox * d[0] + oy * d[1] + oz * d[2]
-        disc = b * b - a * (ox * ox + oy * oy + oz * oz - self.r * self.r)
-        if disc < 0.0:
-            return INF
-        s = math.sqrt(disc)
-        t = (-b - s) / a
-        if t > EPS:
-            return t
-        t = (-b + s) / a
-        return t if t > EPS else INF
-
-    def surface(self, p):
-        n = ((p[0] - self.c[0]) / self.r, (p[1] - self.c[1]) / self.r, (p[2] - self.c[2]) / self.r)
-        nl = n if self.R is None else mat_t_vec(self.R, n)
-        return n, self.tex(p, nl, nl)
-
-
-# ----------------------------------------------------------------------------- scene
-def static_scene():
-    """Room + props. Never changes over time."""
-    wood = tex_checker((0.55, 0.38, 0.22), (0.42, 0.28, 0.15), 0.2)
-    return [
-        Box((0.0, 0.0, 1.5), (4.0, 4.0, 1.5), tex_room, inside=True),  # room 8 x 8 x 3 m
-        Box((2.9, 2.9, 0.4), (0.4, 0.4, 0.4), wood, R=rot((0, 0, 1), math.radians(20))),  # crate
-        Box((-3.5, 1.2, 0.9), (0.3, 0.8, 0.9),
-            tex_checker((0.30, 0.35, 0.50), (0.50, 0.55, 0.70), 0.3)),  # cabinet
-        Box((2.7, -2.6, 0.3), (0.6, 0.4, 0.3),
-            tex_checker((0.70, 0.70, 0.70), (0.35, 0.35, 0.40), 0.15)),  # bench
-        Sphere((-2.6, -2.9, 0.5), 0.5, tex_beachball((0.9, 0.75, 0.1), (0.2, 0.2, 0.25))),  # ball
-    ]
-
-
-def dynamic_scene(t):
-    """The animated centre object at time t [s]: rigid motion plus non-rigid parts."""
-    cx, cy, cz = OBJECT_CENTER
-    tau = 2.0 * math.pi
-    prims = [Box((cx, cy, cz + 0.1 * math.sin(tau * 0.5 * t)), (0.25, 0.25, 0.25), tex_cube,
-                 R=rot((0.3, 0.2, 1.0), tau * 0.25 * t))]
-    for k, (c1, c2) in enumerate(SPHERE_COLOURS):
-        ph = tau * k / 3.0
-        ang = tau * 0.4 * t + ph
-        rad = 0.7 + 0.08 * math.sin(tau * 0.7 * t + ph)
-        pos = (cx + rad * math.cos(ang), cy + rad * math.sin(ang),
-               cz + 0.25 * math.sin(tau * 0.3 * t + 2.0 * ph))
-        r = 0.12 + 0.03 * math.sin(tau * 1.1 * t + ph)  # pulsating radius
-        prims.append(Sphere(pos, r, tex_beachball(c1, c2), R=rot((0, 0, 1), tau * 0.8 * t + ph)))
-    return prims
-
 
 # ----------------------------------------------------------------------------- cameras
-def make_cameras(W, H):
+def camera_specs(rig, orbit_views):
+    """(azimuth, horizontal distance, height) per camera.
+
+    fixed  the three training viewpoints in CAMERAS; the setup the dynamic sequence uses.
+    orbit  `orbit_views` azimuths around the centre at CAMERAS[0]'s distance, with the
+           height swung sinusoidally through two cycles. A flat ring gives almost no
+           vertical parallax, which reconstructs badly; the swing makes it a spiral.
+    """
+    if rig == "fixed":
+        return list(CAMERAS)
+    if rig != "orbit":
+        raise ValueError(f"unknown rig {rig!r}")
+    _, dist, height = CAMERAS[0]
+    return [(360.0 * i / orbit_views, dist,
+             height * (1.0 + 0.4 * math.sin(4.0 * math.pi * i / orbit_views)))
+            for i in range(orbit_views)]
+
+
+def heldout_azimuth(frame, frames):
+    """azimuth(t) = az0 + (az1 - az0) * t / (frames - 1), in degrees."""
+    h = HELDOUT
+    return h["az0"] + (h["az1"] - h["az0"]) * frame / max(1, frames - 1)
+
+
+def make_camera(W, H, az, dist, height):
     f = 0.5 * W / math.tan(math.radians(HFOV_DEG) / 2.0)
-    cams = []
-    for az, dist, height in CAMERAS:
-        a = math.radians(az)
-        C = (OBJECT_CENTER[0] + dist * math.cos(a), OBJECT_CENTER[1] + dist * math.sin(a), height)
-        fwd = norm(sub(OBJECT_CENTER, C))
-        right = norm(cross(fwd, (0.0, 0.0, 1.0)))
-        down = cross(fwd, right)
-        cams.append({"C": C, "right": right, "down": down, "fwd": fwd,
-                     "fx": f, "fy": f, "cx": W / 2.0, "cy": H / 2.0})
-    return cams
+    a = math.radians(az)
+    C = (CENTER[0] + dist * math.cos(a), CENTER[1] + dist * math.sin(a), height)
+    fwd = norm(sub(CENTER, C))
+    right = norm(cross(fwd, (0.0, 0.0, 1.0)))
+    down = cross(fwd, right)
+    return {"C": C, "right": right, "down": down, "fwd": fwd, "az": az,
+            "fx": f, "fy": f, "cx": W / 2.0, "cy": H / 2.0}
+
+
+def make_cameras(W, H, rig="fixed", orbit_views=72):
+    return [make_camera(W, H, az, dist, height) for az, dist, height in camera_specs(rig, orbit_views)]
+
+
+def make_heldout(W, H, frames):
+    h = HELDOUT
+    return [make_camera(W, H, heldout_azimuth(f, frames), h["dist"], h["height"])
+            for f in range(frames)]
+
+
+def c2w(cam):
+    r, d, f, C = cam["right"], cam["down"], cam["fwd"], cam["C"]
+    return [[r[0], d[0], f[0], C[0]], [r[1], d[1], f[1], C[1]],
+            [r[2], d[2], f[2], C[2]], [0.0, 0.0, 0.0, 1.0]]
+
+
+def intrinsics(cam):
+    return [[cam["fx"], 0.0, cam["cx"]], [0.0, cam["fy"], cam["cy"]], [0.0, 0.0, 1.0]]
 
 
 def screen_bbox(cam, lo, hi, W, H):
@@ -334,11 +177,11 @@ def row_hits(cam, culled, v):
     return hits
 
 
-def shade(prim, C, ray, t):
+def shade(prim, C, ray, t, light):
     """Lambert + ambient, single point light, no shadows -> (r, g, b) bytes."""
     p = (C[0] + ray[0] * t, C[1] + ray[1] * t, C[2] + ray[2] * t)
     n, (r, g, b) = prim.surface(p)
-    lx, ly, lz = LIGHT_POS[0] - p[0], LIGHT_POS[1] - p[1], LIGHT_POS[2] - p[2]
+    lx, ly, lz = light[0] - p[0], light[1] - p[1], light[2] - p[2]
     d2 = lx * lx + ly * ly + lz * lz
     ndl = (n[0] * lx + n[1] * ly + n[2] * lz) / math.sqrt(d2)
     k = 255.0 * (AMBIENT + (DIFFUSE * ndl / (1.0 + 0.08 * d2) if ndl > 0.0 else 0.0))
@@ -349,7 +192,9 @@ def to_mm(t):
     return min(65535, int(t * DEPTH_SCALE + 0.5))
 
 
-G = {}  # per-worker state, set by init_worker
+# Per-worker state, set by init_worker. It holds the scene *name*, so every worker
+# process builds the same scene as the parent, whatever the start method.
+G = {}
 
 
 def init_worker(cfg, static):
@@ -357,32 +202,50 @@ def init_worker(cfg, static):
     G["static"] = static
 
 
-def render_static_band(task):
-    ci, v0, v1 = task
-    W, cam = G["W"], G["cams"][ci]
-    culled = cull(static_scene(), cam, W, G["H"])
+def cast_static(cam, scene, W, H, v0, v1):
+    """Static part for rows v0..v1 -> (rgb bytearray, depth array)."""
+    culled = cull(scene.static(), cam, W, H)
     rgb = bytearray(3 * W * (v1 - v0))
     dep = array("H", bytes(2 * W * (v1 - v0)))
     for v in range(v0, v1):
         row = (v - v0) * W
         for u, t, pr, ray in row_hits(cam, culled, v):
             i = row + u
-            rgb[3 * i:3 * i + 3] = shade(pr, cam["C"], ray, t)
+            rgb[3 * i:3 * i + 3] = shade(pr, cam["C"], ray, t, scene.light)
             dep[i] = to_mm(t)
+    return rgb, dep
+
+
+def render_static_band(task):
+    ci, v0, v1 = task
+    rgb, dep = cast_static(G["cams"][ci], SCENES[G["scene"]], G["W"], G["H"], v0, v1)
     return ci, v0, bytes(rgb), dep.tobytes()
 
 
 def render_frame(task):
+    """One camera at one frame. ci < len(cams): a fixed training camera; ci == len(cams):
+    the held-out camera at its pose for this frame."""
     f, ci = task
-    W, H, cam = G["W"], G["H"], G["cams"][ci]
-    if G["static"]:  # full mode: start from the cached background
-        rgb = bytearray(G["static"][ci][0])
-        dep = array("H", G["static"][ci][1])
-    else:  # object mode: black background, invalid depth
-        rgb = bytearray(3 * W * H)
-        dep = array("H", bytes(2 * W * H))
+    W, H = G["W"], G["H"]
+    scene = SCENES[G["scene"]]
+    if ci < len(G["cams"]):
+        cam = G["cams"][ci]
+        if G["full"]:  # start from the cached background
+            rgb = bytearray(G["static"][ci][0])
+            dep = array("H", G["static"][ci][1])
+        else:  # object mode: black background, invalid depth
+            rgb = bytearray(3 * W * H)
+            dep = array("H", bytes(2 * W * H))
+    else:
+        cam = G["heldout"][f]
+        if G["full"]:  # moving camera: no cached background, cast it for this pose
+            rgb, dep = cast_static(cam, scene, W, H, 0, H)
+        else:
+            rgb = bytearray(3 * W * H)
+            dep = array("H", bytes(2 * W * H))
+
     mask = bytearray(W * H)
-    culled = cull(dynamic_scene(f / G["fps"]), cam, W, H)
+    culled = cull(scene.dynamic(f / G["fps"]), cam, W, H)
     if culled:
         for v in range(min(c[3] for c in culled), max(c[4] for c in culled)):
             for u, t, pr, ray in row_hits(cam, culled, v):
@@ -390,7 +253,7 @@ def render_frame(task):
                 mm = to_mm(t)
                 if dep[i] and dep[i] <= mm:  # static geometry in front
                     continue
-                rgb[3 * i:3 * i + 3] = shade(pr, cam["C"], ray, t)
+                rgb[3 * i:3 * i + 3] = shade(pr, cam["C"], ray, t, scene.light)
                 dep[i] = mm
                 mask[i] = 255
     d, name = os.path.join(G["out"], f"cam{ci}"), f"{f:06d}.png"
@@ -425,26 +288,40 @@ def write_depth_png(path, dep, w, h):
     write_png(path, dep.tobytes(), w, h, 1, 16)
 
 
-def write_meta(out, cams, args):
+def write_meta(out, cams, heldout, args):
     W, H = args.width, args.height
     meta = {
-        "width": W, "height": H, "fps": args.fps, "num_frames": args.frames, "mode": args.mode,
+        "scene": args.scene,
+        "width": W, "height": H, "fps": args.fps, "mode": args.mode,
+        "num_frames": 0 if args.mode == "static" else args.frames,
+        "rig": args.rig, "orbit_views": args.orbit_views,
         "depth_scale": DEPTH_SCALE,
         "depth": "uint16 png, z-depth along the optical axis, metres = value / depth_scale, 0 = invalid",
         "world": "right-handed, z-up, metres, floor at z=0",
         "camera_convention": "OpenCV (x right, y down, z forward); c2w = camera-to-world",
         "pixel_center_offset": 0.5,
-        "object_center": OBJECT_CENTER,
+        "object_center": CENTER,
         "cameras": [],
     }
     for i, c in enumerate(cams):
-        r, d, f, C = c["right"], c["down"], c["fwd"], c["C"]
         meta["cameras"].append({
-            "name": f"cam{i}", "fx": c["fx"], "fy": c["fy"], "cx": c["cx"], "cy": c["cy"],
-            "K": [[c["fx"], 0.0, c["cx"]], [0.0, c["fy"], c["cy"]], [0.0, 0.0, 1.0]],
-            "c2w": [[r[0], d[0], f[0], C[0]], [r[1], d[1], f[1], C[1]],
-                    [r[2], d[2], f[2], C[2]], [0.0, 0.0, 0.0, 1.0]],
+            "name": f"cam{i}", "role": "train",
+            "fx": c["fx"], "fy": c["fy"], "cx": c["cx"], "cy": c["cy"],
+            "K": intrinsics(c), "c2w": c2w(c),
         })
+    if heldout:
+        c = heldout[0]
+        name = f"cam{len(cams)}"
+        meta["heldout"] = dict(HELDOUT)
+        meta["cameras"].append({
+            "name": name, "role": "heldout",
+            "fx": c["fx"], "fy": c["fy"], "cx": c["cx"], "cy": c["cy"],
+            "K": intrinsics(c), "c2w": c2w(c),  # frame 0; per-frame poses in poses.json
+            "poses": f"{name}/poses.json",
+        })
+        with open(os.path.join(out, name, "poses.json"), "w") as fh:
+            json.dump({"frames": [{"frame": f, "azimuth_deg": hc["az"], "c2w": c2w(hc)}
+                                  for f, hc in enumerate(heldout)]}, fh, indent=1)
     with open(os.path.join(out, "cameras.json"), "w") as fh:
         json.dump(meta, fh, indent=2)
 
@@ -474,28 +351,42 @@ def progress(label, k, n, t0):
 # ----------------------------------------------------------------------------- main
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--mode", choices=("full", "object"), default="full",
-                    help="full scene, or only the dynamic centre object")
-    ap.add_argument("--frames", type=int, default=60)
-    ap.add_argument("--fps", type=float, default=15.0)
-    ap.add_argument("--width", type=int, default=1920)
-    ap.add_argument("--height", type=int, default=1080)
+    ap.add_argument("--scene", choices=sorted(SCENES), default="room")
+    ap.add_argument("--mode", choices=("full", "object", "static"), default="full",
+                    help="full: scene with the dynamic part; object: only the dynamic "
+                         "part on black; static: only the background plates, no frames")
+    ap.add_argument("--rig", choices=("fixed", "orbit"), default="fixed",
+                    help="fixed: the three training cameras (+ the held-out camera unless "
+                         "--mode static); orbit: a spiral around the centre")
+    ap.add_argument("--orbit-views", type=int, default=72, help="camera count for --rig orbit")
+    ap.add_argument("--no-heldout", action="store_true",
+                    help="skip the panning held-out camera")
+    ap.add_argument("--frames", type=int, default=240)
+    ap.add_argument("--fps", type=float, default=30.0)
+    ap.add_argument("--width", type=int, default=960)
+    ap.add_argument("--height", type=int, default=540)
     ap.add_argument("--out", default="rgbd_out")
     ap.add_argument("--workers", type=int, default=os.cpu_count())
     ap.add_argument("--video", action="store_true", help="also encode videos with ffmpeg")
     args = ap.parse_args()
 
     W, H = args.width, args.height
-    cams = make_cameras(W, H)
-    for ci in range(len(cams)):
-        for kind in ("rgb", "depth", "mask"):
-            os.makedirs(os.path.join(args.out, f"cam{ci}", kind), exist_ok=True)
-    write_meta(args.out, cams, args)
-    cfg = {"W": W, "H": H, "fps": args.fps, "out": args.out, "cams": cams}
+    cams = make_cameras(W, H, args.rig, args.orbit_views)
+    with_heldout = args.rig == "fixed" and args.mode != "static" and not args.no_heldout
+    heldout = make_heldout(W, H, args.frames) if with_heldout else []
+    n_out = len(cams) + (1 if heldout else 0)
+    for ci in range(n_out):
+        os.makedirs(os.path.join(args.out, f"cam{ci}"), exist_ok=True)
+        if args.mode != "static":
+            for kind in ("rgb", "depth", "mask"):
+                os.makedirs(os.path.join(args.out, f"cam{ci}", kind), exist_ok=True)
+    write_meta(args.out, cams, heldout, args)
+    cfg = {"W": W, "H": H, "fps": args.fps, "out": args.out, "cams": cams,
+           "heldout": heldout, "scene": args.scene, "full": args.mode == "full"}
     t0 = time.time()
 
     static = None
-    if args.mode == "full":
+    if args.mode in ("full", "static"):
         rgbs = [bytearray(3 * W * H) for _ in cams]
         deps = [bytearray(2 * W * H) for _ in cams]
         tasks = [(ci, v, min(v + BAND, H)) for ci in range(len(cams)) for v in range(0, H, BAND)]
@@ -509,14 +400,18 @@ def main():
             write_png(os.path.join(args.out, f"cam{ci}", "static_rgb.png"), r, W, H, 3)
             write_depth_png(os.path.join(args.out, f"cam{ci}", "static_depth.png"), array("H", d), W, H)
 
-    t1 = time.time()
-    tasks = [(f, ci) for f in range(args.frames) for ci in range(len(cams))]
-    with mp.Pool(args.workers, init_worker, (cfg, static)) as pool:
-        for k, _ in enumerate(pool.imap_unordered(render_frame, tasks), 1):
-            progress("frames", k, len(tasks), t1)
+    if args.mode != "static":
+        t1 = time.time()
+        # Held-out frames first: each is a full ray-cast, so starting them early keeps
+        # the pool busy to the end instead of finishing on a few long tasks.
+        tasks = [(f, len(cams)) for f in range(args.frames)] if heldout else []
+        tasks += [(f, ci) for f in range(args.frames) for ci in range(len(cams))]
+        with mp.Pool(args.workers, init_worker, (cfg, static)) as pool:
+            for k, _ in enumerate(pool.imap_unordered(render_frame, tasks), 1):
+                progress("frames", k, len(tasks), t1)
 
-    if args.video:
-        encode_videos(args.out, len(cams), args.fps)
+    if args.video and args.mode != "static":
+        encode_videos(args.out, n_out, args.fps)
     print(f"done in {time.time() - t0:.0f}s -> {args.out}", file=sys.stderr)
 
 
