@@ -24,6 +24,15 @@ Two details of the layout here are forced by gsplat and are not free choices:
 2. Drawing returns a third value, a bag of internal quantities, that src/poc/render.py
    discarded. Population editing depends on it, so render() passes it back.
 
+Live training (live.py) adds two things here:
+
+- render_batch(): several cameras in one gsplat call, as the live loop trains on the 3
+  training views of a timestep together.
+- an optional SelectiveAdam optimizer (gsplat's): it updates only the Gaussians marked
+  visible in the current step. Plain Adam keeps moving every Gaussian through its
+  momentum term long after its last real gradient, so in a step that only sees a crop,
+  everything outside the crop would still drift.
+
 Everything that touches the gsplat library lives in this file and strategies.py, so if a
 library function has changed shape, those are the only two places to correct.
 """
@@ -79,6 +88,7 @@ class Splats:
         self.active_sh_degree = 0
         self.packed = packed
         self.absgrad = absgrad
+        self.selective = False  # True: opts are SelectiveAdam, step() needs a visibility mask
 
     @classmethod
     def from_points(cls, xyz, rgb, extent, sh_degree=3, init_opacity=0.1,
@@ -101,13 +111,29 @@ class Splats:
             "shN": shN,
         }
         params = torch.nn.ParameterDict({k: torch.nn.Parameter(v) for k, v in init.items()})
-        opts = {
-            k: torch.optim.Adam([params[k]],
-                                lr=LRS[k] * (extent if k == "means" else 1.0),
-                                eps=1e-15)
-            for k in init
-        }
-        return cls(params, opts, extent, sh_degree, packed, absgrad)
+        return cls(params, make_optimizers(params, extent), extent, sh_degree, packed, absgrad)
+
+    @classmethod
+    def from_checkpoint(cls, path, device="cuda", lr_mult=None, selective=False,
+                        packed=False, absgrad=False):
+        """Load a splats.pt written by train.py or stream.py.
+
+        Only the parameters, the scene extent and the SH degree are restored. The optimizer
+        starts fresh: its running averages belong to the run that wrote the checkpoint
+        (different learning rates, a different densification scheme), not to this one.
+        All SH bands are switched on at once, since the checkpoint has trained them all.
+        """
+        ckpt = torch.load(path, map_location=device)
+        params = torch.nn.ParameterDict({
+            k: torch.nn.Parameter(v.to(device).float().contiguous())
+            for k, v in ckpt["params"].items()
+        })
+        extent = float(ckpt["extent"])
+        opts = make_optimizers(params, extent, lr_mult, selective)
+        splats = cls(params, opts, extent, ckpt["sh_degree"], packed, absgrad)
+        splats.active_sh_degree = splats.sh_degree
+        splats.selective = selective
+        return splats
 
     # --- state -------------------------------------------------------------------
     @property
@@ -129,6 +155,12 @@ class Splats:
     # --- render ------------------------------------------------------------------
     def render(self, viewmat, K, width, height):
         """One view. Returns rgb [H, W, 3], alpha [H, W, 1], info dict."""
+        rgb, alpha, info = self.render_batch(viewmat[None], K[None], width, height)
+        return rgb[0], alpha[0], info
+
+    def render_batch(self, viewmats, Ks, width, height):
+        """C views of the same size in one call: viewmats [C, 4, 4], Ks [C, 3, 3].
+        Returns rgb [C, H, W, 3], alpha [C, H, W, 1], info dict."""
         p = self.params
         # Hand over exactly as many colour coefficients as are currently switched on.
         # Two reasons: gsplat may insist the count matches the requested degree exactly,
@@ -146,24 +178,32 @@ class Splats:
             p["scales"].exp(),
             p["opacities"].sigmoid(),
             colors.contiguous(),
-            viewmats=viewmat[None],
-            Ks=K[None],
+            viewmats=viewmats,
+            Ks=Ks,
             width=width,
             height=height,
             sh_degree=self.active_sh_degree,
             packed=self.packed,
             absgrad=self.absgrad,
         )
-        return rgb[0], alpha[0], info
+        return rgb, alpha, info
 
     # --- optimization ------------------------------------------------------------
     def zero_grad(self):
         for o in self.opts.values():
             o.zero_grad(set_to_none=True)
 
-    def step(self):
-        for o in self.opts.values():
-            o.step()
+    def step(self, visibility=None):
+        """Optimizer step. With SelectiveAdam, only Gaussians where `visibility` is True
+        are updated; others keep their values and running averages untouched."""
+        if self.selective:
+            if visibility is None:
+                raise ValueError("SelectiveAdam needs a visibility mask")
+            for o in self.opts.values():
+                o.step(visibility)
+        else:
+            for o in self.opts.values():
+                o.step()
 
     def state_dict(self):
         return {
@@ -172,6 +212,41 @@ class Splats:
             "sh_degree": self.sh_degree,
             "active_sh_degree": self.active_sh_degree,
         }
+
+
+def make_optimizers(params, extent, lr_mult=None, selective=False):
+    """One optimizer per parameter, at the reference rates times `lr_mult[key]` (a dict,
+    missing keys = 1). `means` is additionally scaled by the scene extent.
+
+    gsplat's strategies resize each optimizer's state when Gaussians are added or removed,
+    which is why there is one per key. SelectiveAdam subclasses torch.optim.Adam and keeps
+    the same state entries, so that resizing works for it too.
+    """
+    lr_mult = lr_mult or {}
+    if selective:
+        from gsplat.optimizers import SelectiveAdam
+    opts = {}
+    for k in params:
+        lr = LRS[k] * (extent if k == "means" else 1.0) * lr_mult.get(k, 1.0)
+        if selective:
+            opts[k] = SelectiveAdam([{"params": [params[k]], "lr": lr, "name": k}],
+                                    eps=1e-15, betas=(0.9, 0.999))
+        else:
+            opts[k] = torch.optim.Adam([params[k]], lr=lr, eps=1e-15)
+    return opts
+
+
+def visible_mask(info, n):
+    """Per-Gaussian bool [N]: drawn with a non-zero footprint in at least one camera of
+    this render call. gsplat 1.5 returns radii as [C, N, 2] (x and y extent), older
+    versions as [C, N]; both are handled. Needs packed=False."""
+    radii = info["radii"]
+    vis = radii > 0
+    if vis.dim() == 3:
+        vis = vis.all(-1)
+    vis = vis.any(0)
+    assert vis.shape[0] == n, f"radii cover {vis.shape[0]} Gaussians, model has {n}"
+    return vis
 
 
 def means_lr_at(step, total, extent, decay_to=0.01):

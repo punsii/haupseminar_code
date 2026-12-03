@@ -21,7 +21,7 @@ _C1, _C2 = 0.01**2, 0.03**2
 
 
 def psnr(pred, gt):
-    """Both [H, W, 3] in [0, 1]."""
+    """Both [H, W, 3] (or any equal shape) in [0, 1]."""
     return (-10 * torch.log10(F.mse_loss(pred, gt))).item()
 
 
@@ -36,9 +36,12 @@ _window_cache = {}
 
 
 def ssim(pred, gt, size=11, sigma=1.5):
-    """Mean SSIM over channels. Both [H, W, 3] in [0, 1]. Differentiable."""
-    x = pred.permute(2, 0, 1)[None]
-    y = gt.permute(2, 0, 1)[None]
+    """Mean SSIM over channels (and views). Both [H, W, 3] or [C, H, W, 3] in [0, 1].
+    Differentiable."""
+    if pred.dim() == 3:
+        pred, gt = pred[None], gt[None]
+    x = pred.permute(0, 3, 1, 2)
+    y = gt.permute(0, 3, 1, 2)
     c = x.shape[1]
 
     key = (size, sigma, x.device, x.dtype, c)
@@ -64,7 +67,8 @@ def photometric_loss(pred, gt, lambda_dssim=0.2):
     """The quantity training minimizes: average pixel error blended with 1 - SSIM.
 
     `lambda_dssim` is how much weight the structural term gets; 0 leaves plain pixel
-    error. Dropping it is worth roughly 0.5-1 dB of final PSNR.
+    error. Dropping it is worth roughly 0.5-1 dB of final PSNR. Accepts single views
+    [H, W, 3] or batches [C, H, W, 3]; a batch gives the mean over its views.
     """
     l1 = (pred - gt).abs().mean()
     if lambda_dssim <= 0:
