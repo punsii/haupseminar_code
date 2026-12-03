@@ -32,8 +32,13 @@ from . import synth_to_colmap
 
 # Gaussian count of the pre-trained model. The default (gradient-driven) densification
 # grew the synthetic scenes to 0.8-1.0 M Gaussians, more than a live step can afford;
-# MCMC with this fixed budget keeps the model at about half that.
-PRETRAIN_CAP = 500_000
+# MCMC keeps the model at this fixed budget instead. A live step's cost is mostly per
+# Gaussian (profiled on an A100), and 200k still depicts the scenes well.
+PRETRAIN_CAP = 200_000
+# The generator shades Lambert + ambient, so colour does not depend on the viewing
+# direction: degree-1 spherical harmonics lose nothing against 3 and are 4x cheaper.
+# (Degree 0 would leave shN an empty tensor, untested with gsplat's optimizers.)
+PRETRAIN_SH_DEGREE = 1
 
 GENERATOR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
@@ -56,9 +61,13 @@ def parse_args(argv=None):
     p.add_argument("--workers", type=int, default=0, help="0 = rgbd_synth's default")
     p.add_argument("--point-stride", type=int, default=8,
                    help="depth pixel stride when back-projecting the initial point cloud")
-    p.add_argument("--max-points", type=int, default=400_000)
+    p.add_argument("--max-points", type=int, default=PRETRAIN_CAP // 2,
+                   help="initial point cloud size (random subset); must stay below the "
+                        "MCMC cap, which never removes Gaussians")
     p.add_argument("--steps", type=int, default=30_000, help="pre-training steps")
-    p.add_argument("--scale", type=float, default=1.0)
+    p.add_argument("--scale", type=float, default=0.5,
+                   help="pre-training image downscale (renders stay at --width x --height); "
+                        "must match stream.py --scale")
     p.add_argument("--strategy", choices=("default", "mcmc"), default="mcmc",
                    help=f"densification; mcmc keeps the model at {PRETRAIN_CAP:,} Gaussians")
     p.add_argument("--holdout", type=int, default=8)
@@ -132,6 +141,7 @@ def main(argv=None):
         "--scale", str(args.scale),
         "--strategy", args.strategy,
         "--cap-max", str(PRETRAIN_CAP),
+        "--sh-degree", str(PRETRAIN_SH_DEGREE),
         "--holdout", str(args.holdout),
     ])
 

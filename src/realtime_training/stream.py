@@ -10,8 +10,8 @@ spiral) and, for each timestep:
      update
   3. renders the held-out camera (cam3, never trained on) at its pose for the timestep
 
-Steps 1-3 together must fit into 1/fps seconds (33.3 ms at 30 fps). The number of steps
-that fit is the main result. Timesteps are simulated on the wall clock: timestep t
+Steps 1-3 together must fit into 1/fps seconds (41.7 ms at the default 24 fps). The
+number of steps that fit is the main result. Timesteps are simulated on the wall clock: timestep t
 arrives t/fps seconds after the start. If an iteration overruns, the timesteps that
 arrived meanwhile are skipped for good and the loop continues with the newest one. There
 is no replay of earlier timesteps: they show the moving parts where they no longer are.
@@ -70,14 +70,15 @@ def parse_args(argv=None):
     p.add_argument("--rep", type=int, default=0, help="repetition number, for the output path")
     p.add_argument("--out", default=None,
                    help="output dir; defaults to out/<scene>/live/<variant>-rep<rep>")
-    p.add_argument("--fps", type=float, default=0,
-                   help="capture and output rate; 0 = the render's own (30). Lower it if not "
-                        "even one step plus the held-out render fits into 1/fps")
+    p.add_argument("--fps", type=float, default=24,
+                   help="capture and output rate; 0 = the render's own (30). Below the "
+                        "render's rate each capture takes the nearest rendered frame")
     p.add_argument("--crop-window", type=int, default=3,
                    help="previous trained timesteps whose masks widen the crop")
     p.add_argument("--crop-pad", type=int, default=16, help="pixels added around the box")
     p.add_argument("--cap-max", type=int, default=0,
-                   help="Gaussian ceiling; 0 = 1.2 x the checkpoint's count")
+                   help="Gaussian ceiling; 0 = the checkpoint's count (relocation only, "
+                        "no adding: adding reallocates every parameter)")
     p.add_argument("--refine-every", type=int, default=10,
                    help="relocate/add Gaussians every N steps, from the first step on")
     p.add_argument("--lr-mult", type=float, default=1.0,
@@ -86,9 +87,12 @@ def parse_args(argv=None):
                    help="extra multiplier on the position learning rate (also scales the "
                         "MCMC position noise)")
     p.add_argument("--noise-lr", type=float, default=5e5, help="MCMC position noise factor")
-    p.add_argument("--lambda-dssim", type=float, default=0.2)
-    p.add_argument("--scale", type=float, default=1.0,
-                   help="image downscale; must match the pre-training run")
+    p.add_argument("--lambda-dssim", type=float, default=0.0,
+                   help="SSIM weight in the live loss; 0 = plain L1. SSIM at 0.2 cost 88 ms "
+                        "of a 111 ms full-image step (A100, 960x540)")
+    p.add_argument("--scale", type=float, default=0.5,
+                   help="image downscale at load, held-out scoring included; must match "
+                        "the pre-training run (synthetic.py --scale)")
     p.add_argument("--min-steps", type=int, default=1,
                    help="steps per timestep even when over budget (overruns get logged)")
     p.add_argument("--margin", type=float, default=1.15,
@@ -103,8 +107,8 @@ def parse_args(argv=None):
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--profile", type=int, default=0, metavar="N",
                    help="instead of a live run: time each phase of N training steps for "
-                        "full and crop images, at scale 1 and 0.5, with and without SSIM; "
-                        "print a table, write profile.json, exit")
+                        "full and crop images, at the loaded resolution and half of it, with "
+                        "SSIM (0.2) and without; print a table, write profile.json, exit")
     args = p.parse_args(argv)
     return args
 
@@ -183,6 +187,7 @@ def plan_crop(current, window, pad, W, H):
 
 # ----------------------------------------------------------------------------- profile
 PHASES = ("render", "loss", "backward", "optimizer", "noise", "refine")
+PROFILE_SSIM = 0.2  # the "on" setting --profile compares against plain L1
 
 
 def profile(args, seq, dev, lr_mult):
@@ -192,8 +197,8 @@ def profile(args, seq, dev, lr_mult):
     then args.profile timed ones on one mid-sequence timestep, with a CUDA sync after
     every phase. `refine` is MCMC relocation + adding, timed only on refine steps (every
     --refine-every); `noise` is the position noise every step gets. Scale 0.5 renders
-    the training views at half size against ground truth downscaled on the GPU, i.e.
-    what a --train-scale 0.5 option would do.
+    the training views at half the loaded size (--scale) against ground truth
+    downscaled on the GPU.
     """
     import torch.nn.functional as F
 
@@ -228,11 +233,11 @@ def profile(args, seq, dev, lr_mult):
           f"{args.profile} timed steps per configuration", flush=True)
     for variant in ("full", "crop"):
         for scale in (1.0, 0.5):
-            for lam in (args.lambda_dssim, 0.0):
+            for lam in (PROFILE_SSIM, 0.0):
                 gts, vms, Ks, w, h = setup(variant, scale)
                 splats = Splats.from_checkpoint(args.init_from, dev, lr_mult=lr_mult,
                                                 selective=True)
-                cap = args.cap_max or int(1.2 * splats.n)
+                cap = args.cap_max or splats.n
                 live = LiveMCMC(cap, refine_every=args.refine_every,
                                 noise_lr=args.noise_lr, device=dev)
                 times = {k: [] for k in PHASES}
@@ -321,7 +326,7 @@ def main(argv=None):
     lr_mult["means"] *= args.means_lr_mult
     splats = Splats.from_checkpoint(args.init_from, dev, lr_mult=lr_mult, selective=True)
     n_init = splats.n
-    cap_max = args.cap_max or int(1.2 * n_init)
+    cap_max = args.cap_max or n_init
     live = LiveMCMC(cap_max, refine_every=args.refine_every, noise_lr=args.noise_lr,
                     device=dev)
     print(f"{T} timesteps x {seq.n_cams} cameras at {W}x{H}, {fps:g} fps "

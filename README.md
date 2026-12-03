@@ -107,23 +107,25 @@ Live trainer (`stream`):
 | Option | Default | |
 |---|---|---|
 | `--variant` | `full` | `full`: whole images; `crop`: mask-box crops |
-| `--fps` | render's (30) | capture/output rate, budget = 1/fps |
+| `--fps` | `24` | capture/output rate, budget = 1/fps; below the render's 30 fps each capture takes the nearest rendered frame |
+| `--scale` | `0.5` | image downscale at load (480×270), held-out scoring included; must match pre-training |
+| `--lambda-dssim` | `0` | SSIM weight in the live loss; plain L1 by default (SSIM cost 88 of 111 ms per full step) |
 | `--crop-window` | `3` | previous trained timesteps whose masks widen the crop |
 | `--crop-pad` | `16` | pixels around the crop box |
-| `--cap-max` | 1.2 × checkpoint | Gaussian ceiling |
+| `--cap-max` | checkpoint's count | Gaussian ceiling; at the default there is no adding, only relocation |
 | `--refine-every` | `10` | steps between relocation/adding |
 | `--lr-mult`, `--means-lr-mult` | `1.0` | multipliers on the reference learning rates |
 | `--min-steps` | `1` | steps per timestep even when over budget |
 | `--rep` | `0` | repetition number (output path only; seed stays 0) |
-| `--profile N` | off | no live run: time each phase of N steps (full/crop × scale 1/0.5 × SSIM on/off), write `profile.json`; see `profile_step.sh` |
+| `--profile N` | off | no live run: time each phase of N steps (full/crop × loaded/half resolution × SSIM 0.2/off), write `profile.json`; see `profile_step.sh` |
 
 ## Densification strategies
 
 | | |
 |---|---|
 | `default` | Original 3DGS adaptive density control: gradient-driven split/clone, opacity pruning, periodic opacity reset. Unbounded Gaussian count. |
-| `mcmc` | 3DGS-MCMC: fixed Gaussian budget, relocating faded Gaussians instead of adding new ones. Used for synthetic pre-training, capped at 500k Gaussians: the default strategy grew those scenes to 0.8–1.0 M, too many for a live step. |
-| `LiveMCMC` | Live trainer only. The MCMC scheme on a fixed refine interval with no stop, with penalties, relocation, adding and position noise restricted to the Gaussians visible in the step. |
+| `mcmc` | 3DGS-MCMC: fixed Gaussian budget, relocating faded Gaussians instead of adding new ones. Used for synthetic pre-training, capped at 200k Gaussians (initial points: 100k): the default strategy grew those scenes to 0.8–1.0 M, and a live step's cost is mostly per Gaussian. |
+| `LiveMCMC` | Live trainer only. The MCMC scheme on a fixed refine interval with no stop, with penalties, relocation, adding and position noise restricted to the Gaussians visible in the step. Noise skips Gaussians above opacity 0.15, where its gate is < 1e-6. |
 
 ## Live training
 
@@ -142,6 +144,9 @@ Live trainer (`stream`):
 - **Both variants.** Only Gaussians visible in a step are updated (gsplat
   `SelectiveAdam`) and densified (`LiveMCMC`). Optimizer state starts fresh, the scene
   extent comes from the checkpoint, all SH bands are on, learning rates are constant.
+- **Speed settings.** 480×270, 24 fps, plain L1 loss, no adding, SH degree 1 (from
+  pre-training; the generator's Lambert shading has no view-dependent colour). Chosen
+  from `--profile` on an A100 to get several steps per timestep.
 - **Scoring.** Held-out renders are kept and scored after the run, on the whole image.
 
 ## Conventions
@@ -195,7 +200,8 @@ pans 30° → 150° at constant speed over the sequence, 2.6 m, 2.0 m high. Defa
 2. **Dynamic sequence** (`--mode full --rig fixed`): per training camera
    `cam{i}/rgb/`, `depth/`, `mask/` per timestep and the object-free `static_rgb.png`;
    `cam3/` the same for the held-out camera plus `poses.json`.
-3. **Static pre-training** on stage 1, through the offline trainer (`mcmc`, 500k Gaussians).
+3. **Static pre-training** on stage 1, through the offline trainer: `mcmc` with 200k
+   Gaussians, SH degree 1, images at `--scale` 0.5 (480×270).
 
 Stage 1 is converted to the COLMAP text layout, so synthetic and photographed scenes share
 one code path. Poses come from exact `c2w` inversion, initial points from back-projected
@@ -211,5 +217,8 @@ gsplat 1.5.3 with torch 2.7.1 builds and trains on the GPU server (offline train
 photographed test scene). All three synthetic scenes have been rendered, pre-trained
 (default strategy, 0.8–1.0 M Gaussians, holdout 35–37 dB) and run through both live
 variants on an RTX 3070. A step took 67–80 ms (full) and 32–40 ms (crop), over the 33 ms
-budget, hence the switch to 500k-Gaussian MCMC pre-training. Held-out PSNR during live
-training (20–28 dB) still lacks a no-update baseline.
+budget, hence the switch to 500k-Gaussian MCMC pre-training. On an A100 that still gave
+one step per timestep (full 111 ms, crop 15 ms); `--profile` showed SSIM taking 88 ms of
+the full step and a ~12 ms per-Gaussian floor. Current settings (200k Gaussians, SH 1,
+480×270, 24 fps, plain L1, no live adding) are for the preliminary results; not yet run.
+Held-out PSNR still lacks a no-update baseline.

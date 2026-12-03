@@ -116,7 +116,8 @@ class LiveMCMC:
       penalties   opacity and scale terms averaged over visible Gaussians only
       relocation  faded visible Gaussians move onto strong visible ones
       adding      new Gaussians are copies of visible ones, up to cap_max
-      noise       position noise on visible Gaussians only
+      noise       position noise on visible Gaussians only (only faded ones get any:
+                  above opacity 0.15 the gate is < 1e-6, so those are skipped)
 
     The schedule suits an open-ended stream: refine every `refine_every` steps from the
     start, never stop. The model is pre-trained, so there is no warm-up.
@@ -221,12 +222,19 @@ class LiveMCMC:
                            lambda v: torch.cat([v, torch.zeros_like(v[:n])]))
         return n
 
+    # Opacity above which the noise gate below is < 1e-6 (sigmoid(-13.8)); those Gaussians
+    # are skipped, which keeps most of them out of the 3x3 matrix work every step.
+    NOISE_MAX_OPACITY = 0.15
+
     def _noise(self, splats, vis, scaler):
         p = splats.params
-        idx = vis.nonzero(as_tuple=True)[0]
+        op_all = p["opacities"].sigmoid()
+        if len(vis) < len(op_all):  # Gaussians added this step: not in vis, not noised
+            vis = torch.cat([vis, vis.new_zeros(len(op_all) - len(vis))])
+        idx = (vis & (op_all < self.NOISE_MAX_OPACITY)).nonzero(as_tuple=True)[0]
         if len(idx) == 0:
             return
-        op = p["opacities"].sigmoid()[idx]
+        op = op_all[idx]
         s = p["scales"].exp()[idx]
         R = _quat_to_rotmat(p["quats"][idx])
         M = R * s[:, None, :]          # R @ diag(s)
