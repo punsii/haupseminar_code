@@ -98,7 +98,7 @@ def parse_args(argv=None):
                         "and seed the time estimates")
     p.add_argument("--max-frames", type=int, default=0, help="0 = all timesteps")
     p.add_argument("--save-renders", action="store_true",
-                   help="write held-out ground truth | render comparisons after the run")
+                   help="write held-out ground truth | render, one PNG per timestep, after the run")
     p.add_argument("--workers", type=int, default=16, help="PNG decoding threads")
     p.add_argument("--seed", type=int, default=0)
     args = p.parse_args(argv)
@@ -348,8 +348,20 @@ def main(argv=None):
         gt = seq.heldout_rgb[t].to(dev).float() / 255.0
         r["heldout_psnr_db"] = psnr(pred, gt)
         r["heldout_ssim"] = ssim(pred, gt).item()
-        if args.save_renders:
-            save_comparison(os.path.join(args.out, "heldout", f"{t:06d}.png"), gt, pred)
+
+    if args.save_renders:
+        # One image per timestep up to the last processed one, ground truth | render. A
+        # skipped timestep shows the latest render, as a live viewer would see it, against
+        # that timestep's ground truth. Numbered by timestep: a 30 fps video of the
+        # directory runs in real time.
+        latest = None
+        for t in range(rows[-1]["timestep"] + 1 if rows else 0):
+            latest = renders.get(t, latest)
+            if latest is None:
+                continue
+            gt = seq.heldout_rgb[t].to(dev).float() / 255.0
+            save_comparison(os.path.join(args.out, "heldout", f"{t:06d}.png"), gt,
+                            latest.float() / 255.0)
 
     csv_path = os.path.join(args.out, "live.csv")
     with open(csv_path, "w", newline="") as fh:
