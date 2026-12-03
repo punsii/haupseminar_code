@@ -101,6 +101,10 @@ def parse_args(argv=None):
                    help="write held-out ground truth | render, one PNG per timestep, after the run")
     p.add_argument("--workers", type=int, default=16, help="PNG decoding threads")
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--profile", type=int, default=0, metavar="N",
+                   help="instead of a live run: time each phase of N training steps for "
+                        "full and crop images, at scale 1 and 0.5, with and without SSIM; "
+                        "print a table, write profile.json, exit")
     args = p.parse_args(argv)
     return args
 
@@ -177,6 +181,121 @@ def plan_crop(current, window, pad, W, H):
     return views, offsets, w, h
 
 
+# ----------------------------------------------------------------------------- profile
+PHASES = ("render", "loss", "backward", "optimizer", "noise", "refine")
+
+
+def profile(args, seq, dev, lr_mult):
+    """Where a live step's time goes. Not a live run: no clock, no budget, no scoring.
+
+    For each configuration, a fresh model from the checkpoint takes 3 untimed steps and
+    then args.profile timed ones on one mid-sequence timestep, with a CUDA sync after
+    every phase. `refine` is MCMC relocation + adding, timed only on refine steps (every
+    --refine-every); `noise` is the position noise every step gets. Scale 0.5 renders
+    the training views at half size against ground truth downscaled on the GPU, i.e.
+    what a --train-scale 0.5 option would do.
+    """
+    import torch.nn.functional as F
+
+    T, W, H = seq.T, seq.width, seq.height
+    t = T // 2
+    gt_full = seq.train_rgb[t].to(dev).float() / 255.0
+    boxes = [mask_boxes(seq.train_mask[i].to(dev)) for i in range(t, max(-1, t - 4), -1)]
+    views, offsets, cw, ch = plan_crop(boxes[0], boxes[1:], args.crop_pad, W, H)
+    if not views:
+        raise SystemExit(f"timestep {t} has no foreground in any view; nothing to crop")
+
+    def setup(variant, scale):
+        gts, vms, Ks = gt_full, seq.viewmats, seq.Ks.clone()
+        w, h = W, H
+        if variant == "crop":
+            gts = torch.stack([gt_full[c, oy:oy + ch, ox:ox + cw]
+                               for c, (ox, oy) in zip(views, offsets)])
+            vms, Ks = seq.viewmats[views], seq.Ks[views].clone()
+            off = torch.tensor(offsets, dtype=Ks.dtype, device=dev)
+            Ks[:, 0, 2] -= off[:, 0]
+            Ks[:, 1, 2] -= off[:, 1]
+            w, h = cw, ch
+        if scale != 1.0:
+            w, h = round(w * scale), round(h * scale)
+            gts = F.interpolate(gts.permute(0, 3, 1, 2), size=(h, w), mode="area")
+            gts = gts.permute(0, 2, 3, 1).contiguous()
+            Ks[:, :2] *= scale
+        return gts, vms, Ks, w, h
+
+    results = []
+    print(f"profile: timestep {t}, crop {cw}x{ch} on {len(views)} views, "
+          f"{args.profile} timed steps per configuration", flush=True)
+    for variant in ("full", "crop"):
+        for scale in (1.0, 0.5):
+            for lam in (args.lambda_dssim, 0.0):
+                gts, vms, Ks, w, h = setup(variant, scale)
+                splats = Splats.from_checkpoint(args.init_from, dev, lr_mult=lr_mult,
+                                                selective=True)
+                cap = args.cap_max or int(1.2 * splats.n)
+                live = LiveMCMC(cap, refine_every=args.refine_every,
+                                noise_lr=args.noise_lr, device=dev)
+                times = {k: [] for k in PHASES}
+                totals = []
+                for step in range(3 + args.profile):
+                    timed = step >= 3
+                    sync()
+                    t0 = clock()
+                    pred, _, info = splats.render_batch(vms, Ks, w, h)
+                    sync(); t1 = clock()
+                    vis = visible_mask(info, splats.n)
+                    loss, _, _ = photometric_loss(pred, gts, lam)
+                    loss = loss + live.regularizer(splats, vis)
+                    sync(); t2 = clock()
+                    loss.backward()
+                    sync(); t3 = clock()
+                    splats.step(vis)
+                    splats.zero_grad()
+                    sync(); t4 = clock()
+                    refine = live.is_refine_step(step)
+                    with torch.no_grad():
+                        if refine:
+                            live._relocate(splats, vis)
+                            live._add(splats, vis)
+                        sync(); t5 = clock()
+                        live._noise(splats, vis, splats.means_lr() * live.noise_lr)
+                    sync(); t6 = clock()
+                    if not timed:
+                        continue
+                    for k, dt in zip(("render", "loss", "backward", "optimizer"),
+                                     (t1 - t0, t2 - t1, t3 - t2, t4 - t3)):
+                        times[k].append(dt)
+                    times["noise"].append(t6 - t5)
+                    if refine:
+                        times["refine"].append(t5 - t4)
+                    else:
+                        totals.append(t6 - t0)
+                med = {k: (statistics.median(v) * 1e3 if v else float("nan"))
+                       for k, v in times.items()}
+                res = {"variant": variant, "scale": scale, "lambda_dssim": lam,
+                       "size": f"{w}x{h}", "views": len(vms), "n_gaussians": splats.n,
+                       "step_ms": statistics.median(totals) * 1e3 if totals else float("nan"),
+                       **{f"{k}_ms": v for k, v in med.items()}}
+                results.append(res)
+                del splats, live
+                torch.cuda.empty_cache()
+
+    head = f"{'variant':7} {'scale':>5} {'ssim':>4} {'size':>9} {'step':>7} " + \
+        " ".join(f"{k:>9}" for k in PHASES)
+    print(head)
+    for r in results:
+        print(f"{r['variant']:7} {r['scale']:5.2f} {'on' if r['lambda_dssim'] > 0 else 'off':>4} "
+              f"{r['size']:>9} {r['step_ms']:7.2f} "
+              + " ".join(f"{r[k + '_ms']:9.2f}" for k in PHASES))
+    print("ms, medians. step = one non-refine step; refine adds on every "
+          f"{args.refine_every}th step.")
+    path = os.path.join(args.out, "profile.json")
+    with open(path, "w") as fh:
+        json.dump({"checkpoint": args.init_from, "data": args.data, "timestep": t,
+                   "gpu": torch.cuda.get_device_name(dev), "results": results}, fh, indent=2)
+    print(f"wrote {path}")
+
+
 # ----------------------------------------------------------------------------- run
 def main(argv=None):
     args = parse_args(argv)
@@ -194,7 +313,8 @@ def main(argv=None):
     ratio = seq.fps / fps
     n_capture = int((T - 1) / ratio + 1e-9) + 1
     if args.out is None:
-        args.out = os.path.join("out", seq.scene, "live", f"{args.variant}-rep{args.rep}")
+        run = "profile" if args.profile else f"{args.variant}-rep{args.rep}"
+        args.out = os.path.join("out", seq.scene, "live", run)
     os.makedirs(args.out, exist_ok=True)
 
     lr_mult = {k: args.lr_mult for k in LRS}
@@ -211,6 +331,11 @@ def main(argv=None):
 
     vm_all, K_all = seq.viewmats, seq.Ks
     held_K = seq.heldout_K
+
+    if args.profile:
+        del splats, live
+        profile(args, seq, dev, lr_mult)
+        return
 
     def train_step(step, gts, vms, Ks, w, h):
         pred, _, info = splats.render_batch(vms, Ks, w, h)

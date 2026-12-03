@@ -115,6 +115,7 @@ Live trainer (`stream`):
 | `--lr-mult`, `--means-lr-mult` | `1.0` | multipliers on the reference learning rates |
 | `--min-steps` | `1` | steps per timestep even when over budget |
 | `--rep` | `0` | repetition number (output path only; seed stays 0) |
+| `--profile N` | off | no live run: time each phase of N steps (full/crop × scale 1/0.5 × SSIM on/off), write `profile.json`; see `profile_step.sh` |
 
 ## Densification strategies
 
