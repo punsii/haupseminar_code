@@ -158,9 +158,12 @@ class Splats:
         rgb, alpha, info = self.render_batch(viewmat[None], K[None], width, height)
         return rgb[0], alpha[0], info
 
-    def render_batch(self, viewmats, Ks, width, height):
+    def render_batch(self, viewmats, Ks, width, height, depth=False):
         """C views of the same size in one call: viewmats [C, 4, 4], Ks [C, 3, 3].
-        Returns rgb [C, H, W, 3], alpha [C, H, W, 1], info dict."""
+        Returns rgb [C, H, W, 3], alpha [C, H, W, 1], info dict. With depth=True, rgb is
+        followed by depth [C, H, W] in the same call: gsplat's expected depth ("ED"), the
+        opacity-weighted mean camera-space z, which is what a depth sensor's z-depth map
+        measures. Both are differentiable."""
         p = self.params
         # Hand over exactly as many colour coefficients as are currently switched on.
         # Two reasons: gsplat may insist the count matches the requested degree exactly,
@@ -185,7 +188,10 @@ class Splats:
             sh_degree=self.active_sh_degree,
             packed=self.packed,
             absgrad=self.absgrad,
+            render_mode="RGB+ED" if depth else "RGB",
         )
+        if depth:
+            return rgb[..., :3], rgb[..., 3], alpha, info
         return rgb, alpha, info
 
     # --- optimization ------------------------------------------------------------

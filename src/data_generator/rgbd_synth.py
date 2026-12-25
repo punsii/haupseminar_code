@@ -4,16 +4,18 @@ rgbd_synth.py - synthetic multi-view RGB-D sequence generator (Python stdlib onl
 
 Scenes live in scenes.py (--scene room | mannequin | street). All scenes share one rig:
 three fixed training cameras at azimuth 0/120/240 deg, 2.6 m from the centre, 1.6 m
-high, plus (in full/object mode) a held-out camera `cam3` that pans 30 -> 150 deg at
-2.6 m, 2.0 m high, over the sequence. Every camera renders the same timestamp
-t = frame / fps.
+high, plus (in full/object mode) two panning cameras that are never trained on: `cam3`
+(held-out, reported) pans 30 -> 150 deg at 2.6 m, 2.0 m high, and `cam4` (tuning only)
+pans 270 -> 150 deg at 2.6 m, 1.2 m high, over the sequence. Every camera renders the
+same timestamp t = frame / fps.
 
 Output (per camera i):
     out/cam{i}/rgb/000000.png      8-bit RGB
     out/cam{i}/depth/000000.png    16-bit z-depth in mm (0 = no surface)
     out/cam{i}/mask/000000.png     8-bit, 255 where the dynamic part is visible
     out/cam{i}/static_*.png        background plate without the dynamic part (fixed cameras)
-    out/cam3/poses.json            held-out camera pose per frame
+    out/cam{3,4}/static_rgb/000000.png  panning cameras: background without the dynamic part
+    out/cam{3,4}/poses.json        panning camera pose per frame
     out/cameras.json               intrinsics K, camera-to-world c2w, roles, fps, conventions
 
 Conventions: world z-up, metres, floor at z = 0. Cameras use OpenCV axes
@@ -30,8 +32,8 @@ Usage:
 For the fixed cameras, the static part is ray-cast once per camera; per frame only the
 pixels covered by the dynamic part's projected bounding boxes are ray-cast and
 z-composited on top. There are no shadows, so the cached background stays exact. The
-held-out camera moves, so it has no cached background: every one of its frames is a full
-ray-cast, which makes it the most expensive part of a render.
+panning cameras move, so they have no cached background: every one of their frames is a full
+ray-cast, which makes them the most expensive part of a render.
 """
 import argparse
 import json
@@ -53,10 +55,18 @@ from scenes import CENTER, EPS, INF, SCENES, cross, dot, norm, sub  # noqa: E402
 # Shared by every scene.
 # Training cameras: (azimuth [deg], horizontal distance to CENTER [m], height [m])
 CAMERAS = [(0.0, 2.6, 1.6), (120.0, 2.6, 1.6), (240.0, 2.6, 1.6)]
-# Held-out camera: pans at constant speed from az0 to az1 over the sequence. Higher than
-# the training cameras, so it never coincides with one, and inside the static spiral's
-# height range (0.96-2.24 m).
-HELDOUT = {"az0": 30.0, "az1": 150.0, "dist": 2.6, "height": 2.0}
+# Panning cameras that are never trained on. Each pans at constant speed from az0 to az1
+# over the sequence. Neither shares a height with the training cameras (1.6 m), so
+# neither ever coincides with one, and both stay inside the static spiral's height range
+# (0.96-2.24 m).
+#   cam3  role "heldout": the reported evaluation camera.
+#   cam4  role "tuning": only for choosing hyperparameters, never reported. It runs the
+#         other way, lower, over the other side of the rig, so tuning never sees cam3's
+#         views.
+HELDOUT = [
+    {"role": "heldout", "az0": 30.0, "az1": 150.0, "dist": 2.6, "height": 2.0},
+    {"role": "tuning", "az0": 270.0, "az1": 150.0, "dist": 2.6, "height": 1.2},
+]
 HFOV_DEG = 70.0
 AMBIENT, DIFFUSE = 0.35, 1.0
 DEPTH_SCALE = 1000.0  # depth png value per metre (-> mm)
@@ -82,9 +92,8 @@ def camera_specs(rig, orbit_views):
             for i in range(orbit_views)]
 
 
-def heldout_azimuth(frame, frames):
+def heldout_azimuth(h, frame, frames):
     """azimuth(t) = az0 + (az1 - az0) * t / (frames - 1), in degrees."""
-    h = HELDOUT
     return h["az0"] + (h["az1"] - h["az0"]) * frame / max(1, frames - 1)
 
 
@@ -104,9 +113,9 @@ def make_cameras(W, H, rig="fixed", orbit_views=72):
 
 
 def make_heldout(W, H, frames):
-    h = HELDOUT
-    return [make_camera(W, H, heldout_azimuth(f, frames), h["dist"], h["height"])
-            for f in range(frames)]
+    """Per panning camera in HELDOUT: its camera at every frame."""
+    return [[make_camera(W, H, heldout_azimuth(h, f, frames), h["dist"], h["height"])
+             for f in range(frames)] for h in HELDOUT]
 
 
 def c2w(cam):
@@ -223,8 +232,10 @@ def render_static_band(task):
 
 
 def render_frame(task):
-    """One camera at one frame. ci < len(cams): a fixed training camera; ci == len(cams):
-    the held-out camera at its pose for this frame."""
+    """One camera at one frame. ci < len(cams): a fixed training camera; ci >= len(cams):
+    panning camera ci - len(cams) at its pose for this frame. In full mode a panning
+    camera also writes its background without the dynamic part, static_rgb/NNNNNN.png,
+    for scoring the static model from the same poses."""
     f, ci = task
     W, H = G["W"], G["H"]
     scene = SCENES[G["scene"]]
@@ -237,9 +248,11 @@ def render_frame(task):
             rgb = bytearray(3 * W * H)
             dep = array("H", bytes(2 * W * H))
     else:
-        cam = G["heldout"][f]
+        cam = G["heldout"][ci - len(G["cams"])][f]
         if G["full"]:  # moving camera: no cached background, cast it for this pose
             rgb, dep = cast_static(cam, scene, W, H, 0, H)
+            write_png(os.path.join(G["out"], f"cam{ci}", "static_rgb", f"{f:06d}.png"),
+                      rgb, W, H, 3)
         else:
             rgb = bytearray(3 * W * H)
             dep = array("H", bytes(2 * W * H))
@@ -309,19 +322,18 @@ def write_meta(out, cams, heldout, args):
             "fx": c["fx"], "fy": c["fy"], "cx": c["cx"], "cy": c["cy"],
             "K": intrinsics(c), "c2w": c2w(c),
         })
-    if heldout:
-        c = heldout[0]
-        name = f"cam{len(cams)}"
-        meta["heldout"] = dict(HELDOUT)
+    for k, (spec, frames) in enumerate(zip(HELDOUT, heldout)):
+        c = frames[0]
+        name = f"cam{len(cams) + k}"
         meta["cameras"].append({
-            "name": name, "role": "heldout",
+            "name": name, "role": spec["role"], "pan": dict(spec),
             "fx": c["fx"], "fy": c["fy"], "cx": c["cx"], "cy": c["cy"],
             "K": intrinsics(c), "c2w": c2w(c),  # frame 0; per-frame poses in poses.json
             "poses": f"{name}/poses.json",
         })
         with open(os.path.join(out, name, "poses.json"), "w") as fh:
             json.dump({"frames": [{"frame": f, "azimuth_deg": hc["az"], "c2w": c2w(hc)}
-                                  for f, hc in enumerate(heldout)]}, fh, indent=1)
+                                  for f, hc in enumerate(frames)]}, fh, indent=1)
     with open(os.path.join(out, "cameras.json"), "w") as fh:
         json.dump(meta, fh, indent=2)
 
@@ -360,7 +372,7 @@ def main():
                          "--mode static); orbit: a spiral around the centre")
     ap.add_argument("--orbit-views", type=int, default=72, help="camera count for --rig orbit")
     ap.add_argument("--no-heldout", action="store_true",
-                    help="skip the panning held-out camera")
+                    help="skip the panning cameras (cam3 held-out, cam4 tuning)")
     ap.add_argument("--frames", type=int, default=240)
     ap.add_argument("--fps", type=float, default=30.0)
     ap.add_argument("--width", type=int, default=960)
@@ -374,11 +386,14 @@ def main():
     cams = make_cameras(W, H, args.rig, args.orbit_views)
     with_heldout = args.rig == "fixed" and args.mode != "static" and not args.no_heldout
     heldout = make_heldout(W, H, args.frames) if with_heldout else []
-    n_out = len(cams) + (1 if heldout else 0)
+    n_out = len(cams) + len(heldout)
     for ci in range(n_out):
         os.makedirs(os.path.join(args.out, f"cam{ci}"), exist_ok=True)
         if args.mode != "static":
-            for kind in ("rgb", "depth", "mask"):
+            kinds = ["rgb", "depth", "mask"]
+            if ci >= len(cams) and args.mode == "full":
+                kinds.append("static_rgb")
+            for kind in kinds:
                 os.makedirs(os.path.join(args.out, f"cam{ci}", kind), exist_ok=True)
     write_meta(args.out, cams, heldout, args)
     cfg = {"W": W, "H": H, "fps": args.fps, "out": args.out, "cams": cams,
@@ -404,7 +419,7 @@ def main():
         t1 = time.time()
         # Held-out frames first: each is a full ray-cast, so starting them early keeps
         # the pool busy to the end instead of finishing on a few long tasks.
-        tasks = [(f, len(cams)) for f in range(args.frames)] if heldout else []
+        tasks = [(f, len(cams) + k) for k in range(len(heldout)) for f in range(args.frames)]
         tasks += [(f, ci) for f in range(args.frames) for ci in range(len(cams))]
         with mp.Pool(args.workers, init_worker, (cfg, static)) as pool:
             for k, _ in enumerate(pool.imap_unordered(render_frame, tasks), 1):

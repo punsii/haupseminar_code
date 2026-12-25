@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Live training: every scene x variant x repetition -> out/<scene>/live/<variant>-rep<N>/
-# Needs ./pre_training.sh first.
+# plus one static reference per scene (the checkpoint without live updates, scored the
+# same way) -> out/<scene>/live/static-reference/. Needs ./pre_training.sh first.
 # Usage: ./live_training.sh [scene ...]            (default: room mannequin street)
 # REPS=1 ./live_training.sh room                   fewer repetitions
-# EXTRA="--save-renders" ./live_training.sh        extra options for stream.py
+# EXTRA="--fps 15" ./live_training.sh              extra options for stream.py
+# Tables afterwards: python -m realtime_training.summarize out/*/live
 set -euo pipefail
 cd "$(dirname "$0")"
 # gsplat warns about TORCH_CUDA_ARCH_LIST on every kernel load; harmless
@@ -19,13 +21,18 @@ for s in "${scenes[@]}"; do
     echo "missing $ckpt - run ./pre_training.sh $s first" >&2
     exit 1
   fi
+  data=out/synthetic/$s/render_dynamic
+  echo "=== static reference: $s ==="
+  python -m realtime_training.stream --data "$data" --init-from "$ckpt" \
+    --static-reference ${EXTRA:-}
   for v in full crop; do
     for ((r = 0; r < REPS; r++)); do
       echo "=== live: $s $v rep $r ==="
-      python -m realtime_training.stream \
-        --data "out/synthetic/$s/render_dynamic" \
-        --init-from "$ckpt" \
+      python -m realtime_training.stream --data "$data" --init-from "$ckpt" \
         --variant "$v" --rep "$r" ${EXTRA:-}
     done
   done
 done
+dirs=()
+for s in "${scenes[@]}"; do dirs+=("out/$s/live"); done
+python -m realtime_training.summarize "${dirs[@]}"

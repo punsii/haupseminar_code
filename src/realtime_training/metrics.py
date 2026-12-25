@@ -38,6 +38,11 @@ _window_cache = {}
 def ssim(pred, gt, size=11, sigma=1.5):
     """Mean SSIM over channels (and views). Both [H, W, 3] or [C, H, W, 3] in [0, 1].
     Differentiable."""
+    return ssim_map(pred, gt, size, sigma).mean()
+
+
+def ssim_map(pred, gt, size=11, sigma=1.5):
+    """Per-pixel SSIM [N, 3, H, W] for inputs [H, W, 3] (N = 1) or [N, H, W, 3]."""
     if pred.dim() == 3:
         pred, gt = pred[None], gt[None]
     x = pred.permute(0, 3, 1, 2)
@@ -60,7 +65,38 @@ def ssim(pred, gt, size=11, sigma=1.5):
 
     num = (2 * mu_xy + _C1) * (2 * sigma_xy + _C2)
     den = (mu_x2 + mu_y2 + _C1) * (sigma_x2 + sigma_y2 + _C2)
-    return (num / den).mean()
+    return num / den
+
+
+def region_scores(pred, gt, mask):
+    """Held-out scores for one image, [H, W, 3] in [0, 1], split by a foreground mask
+    [H, W] (bool): PSNR and SSIM of the whole image, inside the mask (fg) and outside it
+    (bg). Region PSNR uses the mean squared error over the region's pixels; region SSIM
+    averages the SSIM map over them (its 11-pixel windows still see across the border).
+    A region with no pixels scores NaN."""
+    se = ((pred - gt) ** 2).mean(-1)  # [H, W]
+    sm = ssim_map(pred, gt)[0].mean(0)  # [H, W]
+    out = {}
+    for name, m in (("", None), ("_fg", mask), ("_bg", ~mask)):
+        if m is None:
+            mse, s = se.mean(), sm.mean()
+        elif m.any():
+            mse, s = se[m].mean(), sm[m].mean()
+        else:
+            out[f"psnr{name}"] = out[f"ssim{name}"] = float("nan")
+            continue
+        out[f"psnr{name}"] = (-10 * torch.log10(mse)).item()
+        out[f"ssim{name}"] = s.item()
+    return out
+
+
+def depth_l1(pred, gt):
+    """Mean absolute depth error in metres over pixels with ground-truth depth (gt > 0).
+    pred, gt: equal shapes, e.g. [C, H, W]."""
+    valid = gt > 0
+    if not valid.any():
+        return pred.sum() * 0.0
+    return (pred - gt).abs()[valid].mean()
 
 
 def photometric_loss(pred, gt, lambda_dssim=0.2):

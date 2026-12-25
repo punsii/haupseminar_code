@@ -1,7 +1,7 @@
 # rt3dgs
 
 Gaussian Splatting training experiments: keeping a pre-trained scene model up to date, in
-real time, while something moves through the scene in front of three fixed cameras.
+real time, while something moves through the scene in front of three fixed RGB-D cameras.
 
 [gsplat](https://github.com/nerfstudio-project/gsplat) rasterizes the Gaussians and provides
 the densification building blocks. The training loops are this repo's. Data is synthetic,
@@ -13,7 +13,7 @@ Two trainers over one model:
 | | |
 |---|---|
 | `realtime_training.train` | Offline. One random view per step, standard recipe. Static pre-training, and a check of the quality a scene supports. |
-| `realtime_training.stream` | Live. Starts from a pre-trained checkpoint; trains on each synchronized 3-camera timestep within a 1/fps budget, then renders a held-out panning camera. The research question. |
+| `realtime_training.stream` | Live. Starts from a pre-trained checkpoint; trains on each synchronized 3-camera RGB-D timestep within a 1/fps budget, then renders a held-out panning camera. The research question. |
 
 ## Requirements
 
@@ -44,6 +44,7 @@ src/realtime_training/   trainers
   metrics.py             PSNR, SSIM, photometric loss
   train.py               offline training
   stream.py              live training
+  summarize.py           tables over live runs: median [min-max] over repetitions
   synthetic.py           synthetic experiment: generate, render, pre-train
   synth_to_colmap.py     synthetic render -> COLMAP text layout, points from depth
 src/data_generator/      synthetic multi-view generator with exact ground truth
@@ -51,13 +52,32 @@ src/data_generator/      synthetic multi-view generator with exact ground truth
   scenes.py              primitives, textures, the three scenes
 src/poc/                 original from-scratch rasterizer, superseded; smoke test lives here
 colmap.sh                COLMAP pipeline
+render.sh                render all scenes (CPU)
+pre_training.sh          static pre-training (GPU)
+profile_step.sh          step cost per training size
+tune.sh                  hyperparameter grid on the tuning camera
+sweep.sh                 Gaussian-count and resolution sweeps
+live_training.sh         final live runs + static references
+render_comparison.sh     held-out comparison videos
 ```
 
 All gsplat calls are confined to `model.py` and `strategies.py`.
 
 ## Usage
 
-The synthetic experiment, per scene (`room`, `mannequin`, `street`):
+The synthetic experiment, in order (each script takes scene names, default all three):
+
+```bash
+./render.sh              # CPU: 1920x1080 renders of all scenes, converted
+./pre_training.sh        # GPU: static checkpoints, scored from cam3's poses
+./profile_step.sh room   # step cost and memory per training size -> choose size and fps
+./tune.sh room           # learning rates and depth weight, scored on cam4
+./sweep.sh room          # Gaussian count and resolution
+./live_training.sh       # final runs: 3 scenes x 2 variants x 3 reps + static references
+python -m realtime_training.summarize out/*/live
+```
+
+Or by hand, per scene (`room`, `mannequin`, `street`):
 
 ```bash
 # render (static spiral + dynamic sequence), convert, pre-train -> out/synthetic/room/
@@ -71,9 +91,12 @@ python -m realtime_training.stream --data out/synthetic/room/render_dynamic \
 ```
 
 Live output defaults to `out/<scene>/live/<variant>-rep<N>/`: `live.csv` (one row per
-processed timestep: upload/step/render times, steps, crop size, held-out PSNR/SSIM,
-Gaussian count, held-out azimuth), `run.json` (settings, versions, summary), `splats.pt`.
-`--save-renders` adds held-out ground-truth/render comparisons.
+processed timestep: upload/step/render times, steps, crop size, held-out PSNR/SSIM for the
+whole image, foreground and background, foreground pixel count, Gaussian count, held-out
+azimuth), `run.json` (settings, GPU, driver, CUDA/torch/gsplat versions, peak GPU memory,
+summary), `splats.pt`. `--save-renders` adds held-out ground-truth/render comparisons.
+`--static-reference` writes the same files for the checkpoint without updates, to
+`out/<scene>/live/static-reference/`.
 
 Photographed scenes: poses and point cloud from `../data/<scene>/images/*.jpg`, then the
 offline trainer:
@@ -95,7 +118,8 @@ Offline trainer (`train`):
 | Option | Default | |
 |---|---|---|
 | `--steps` | `30000` | |
-| `--holdout` | `8` | every Nth view excluded from training and scored |
+| `--holdout` | `8` | every Nth view excluded from training and scored (synthetic: `0`) |
+| `--eval-pan` | off | also score from a panning camera's poses in this dynamic render, against its object-free frames (synthetic: cam3) |
 | `--scale` | `1.0` | image downscale; only compare runs at equal scale |
 | `--strategy` | `default` | densification strategy; see below |
 | `--cap-max` | `1000000` | Gaussian ceiling, `mcmc` only |
@@ -107,9 +131,12 @@ Live trainer (`stream`):
 | Option | Default | |
 |---|---|---|
 | `--variant` | `full` | `full`: whole images; `crop`: mask-box crops |
+| `--lambda-depth` | `0.1` | weight of the depth L1 term (metres); `0` = colour only, depth not loaded. Placeholder until tuning |
+| `--heldout` | `heldout` | panning camera to render and score: `heldout` (cam3, reported) or `tuning` (cam4) |
+| `--static-reference` | off | no training: score the checkpoint as it is, same metrics |
 | `--fps` | `24` | capture/output rate, budget = 1/fps; below the render's 30 fps each capture takes the nearest rendered frame |
-| `--scale` | `0.5` | image downscale at load (480×270), held-out scoring included; must match pre-training |
-| `--lambda-dssim` | `0` | SSIM weight in the live loss; plain L1 by default (SSIM cost 88 of 111 ms per full step) |
+| `--scale` | `0.5` | image downscale at load (960×540 of the 1920×1080 renders), held-out scoring included; must match pre-training |
+| `--lambda-dssim` | `0` | SSIM weight in the live loss; off by default (it dominated the step time) |
 | `--crop-window` | `3` | previous trained timesteps whose masks widen the crop |
 | `--crop-pad` | `16` | pixels around the crop box |
 | `--cap-max` | checkpoint's count | Gaussian ceiling; at the default there is no adding, only relocation |
@@ -117,7 +144,7 @@ Live trainer (`stream`):
 | `--lr-mult`, `--means-lr-mult` | `1.0` | multipliers on the reference learning rates |
 | `--min-steps` | `1` | steps per timestep even when over budget |
 | `--rep` | `0` | repetition number (output path only; seed stays 0) |
-| `--profile N` | off | no live run: time each phase of N steps (full/crop × loaded/half resolution × SSIM 0.2/off), write `profile.json`; see `profile_step.sh` |
+| `--profile N` | off | no live run: time each phase of N steps and record peak memory (full/crop × `--profile-sizes` × L1 / L1+SSIM / L1+depth), write `profile.json`; see `profile_step.sh` |
 
 ## Densification strategies
 
@@ -132,22 +159,30 @@ Live trainer (`stream`):
 - **Clock.** Timestep t arrives t/fps after the start. Each iteration takes the newest
   timestep: upload (host → GPU), as many steps as fit, held-out render. All three count
   against 1/fps. Overruns skip the timesteps that arrived meanwhile; nothing is replayed.
-- **Steps.** One step renders all 3 training views in one gsplat call, averages the loss
-  and makes one update. The loop stops when the elapsed time plus conservative estimates
+- **Steps.** One step renders all 3 training views (colour and expected depth) in one
+  gsplat call, averages the loss and makes one update. Loss: L1 on colour plus
+  `--lambda-depth` × L1 on depth in metres, over pixels with a ground-truth surface. The loop stops when the elapsed time plus conservative estimates
   of one more step and the held-out render would exceed the budget. Every step is
   followed by a CUDA sync, so the timing is real GPU time.
-- **Buffers.** All frames are decoded into pinned host memory before the run, standing
-  in for a camera driver's buffers; only the upload is timed.
+- **Buffers.** All frames (colour, 16-bit depth, masks) are decoded into pinned host
+  memory before the run, standing in for a camera driver's buffers; only the upload is
+  timed. Downscaling at load: colour by area, depth and masks nearest-neighbour.
 - **Crop variant.** Per view: bounding box of the masks of the current and the 3 previous
   trained timesteps, +16 px, clipped. One crop size for the 3 views (the largest),
   each centred on its own box. Loss over the whole crop.
 - **Both variants.** Only Gaussians visible in a step are updated (gsplat
   `SelectiveAdam`) and densified (`LiveMCMC`). Optimizer state starts fresh, the scene
   extent comes from the checkpoint, all SH bands are on, learning rates are constant.
-- **Speed settings.** 480×270, 24 fps, plain L1 loss, no adding, SH degree 1 (from
-  pre-training; the generator's Lambert shading has no view-dependent colour). Chosen
-  from `--profile` on an A100 to get several steps per timestep.
-- **Scoring.** Held-out renders are kept and scored after the run, on the whole image.
+- **Speed settings.** No SSIM in the live loss, no adding, SH degree 1 (from
+  pre-training; the generator's Lambert shading has no view-dependent colour). The
+  training size and fps are chosen on the RTX 3070 from `profile_step.sh`.
+- **Scoring.** Held-out renders are kept and scored after the run, at processed
+  timesteps only: PSNR and SSIM on the whole image, inside the held-out camera's exact
+  foreground mask and outside it (SSIM map averaged over the region). Summaries: mean over
+  the final tenth of the sequence, and over all processed timesteps. Foreground means
+  skip timesteps where the object is out of view.
+- **Tuning camera.** Hyperparameters are chosen on cam4 (`--heldout tuning`, `tune.sh`),
+  never on the reported cam3.
 
 ## Conventions
 
@@ -172,8 +207,8 @@ Shared by COLMAP, gsplat and `src/data_generator/rgbd_synth.py`.
 - Out of memory: lower `--scale` first. It does not bound the Gaussian count — use
   `--strategy mcmc --cap-max` for that.
 - `rgbd_synth.py` is stdlib-only ray casting, so its cost scales with
-  resolution × view count. The held-out camera moves, so each of its frames is a full
-  ray-cast; it dominates a dynamic render.
+  resolution × view count. The panning cameras move, so each of their frames is a full
+  ray-cast; they dominate a dynamic render.
 
 ## Synthetic data
 
@@ -188,9 +223,14 @@ a reconstruction problem.
 | `street` | street corner at ~1:5: crossing roads with markings and crosswalks, sidewalks, building blocks, lamp posts, bench, bin, trees | four cars on fixed lanes, one pedestrian on the crosswalk |
 
 One rig for all scenes: training cameras at azimuth 0/120/240°, 2.6 m from the centre,
-1.6 m high, 70° horizontal field of view, looking at (0, 0, 1). Held-out camera `cam3`:
-pans 30° → 150° at constant speed over the sequence, 2.6 m, 2.0 m high. Defaults:
-960×540, 30 fps, 240 frames (8 s). No shadows; backgrounds perfectly static.
+1.6 m high, 70° horizontal field of view, looking at (0, 0, 1). Two panning cameras that
+are never trained on, at constant speed over the sequence, 2.6 m from the centre:
+- `cam3`, held-out (reported): 30° → 150°, 2.0 m high.
+- `cam4`, tuning only: 270° → 150°, 1.2 m high.
+
+Defaults (`synthetic.py`): 1920×1080, 30 fps, 240 frames (8 s). No shadows; backgrounds
+perfectly static. In street, the moving objects leave both panning cameras' view for the
+last ~47 frames.
 
 `synthetic.py` runs three stages:
 
@@ -199,9 +239,12 @@ pans 30° → 150° at constant speed over the sequence, 2.6 m, 2.0 m high. Defa
    ring has almost no vertical parallax and reconstructs badly.
 2. **Dynamic sequence** (`--mode full --rig fixed`): per training camera
    `cam{i}/rgb/`, `depth/`, `mask/` per timestep and the object-free `static_rgb.png`;
-   `cam3/` the same for the held-out camera plus `poses.json`.
-3. **Static pre-training** on stage 1, through the offline trainer: `mcmc` with 200k
-   Gaussians, SH degree 1, images at `--scale` 0.5 (480×270).
+   `cam3/` and `cam4/` the same for the panning cameras, plus `poses.json` and the
+   object-free frame per pose, `static_rgb/`.
+3. **Static pre-training** on all stage-1 views, through the offline trainer: `mcmc`
+   with 200k Gaussians (`--cap-max`), SH degree 1, images at `--scale` 0.5 (960×540).
+   Scored from cam3's 240 poses against `cam3/static_rgb/` (`metrics.json` next to the
+   checkpoint); those poses never enter training or the initial point cloud.
 
 Stage 1 is converted to the COLMAP text layout, so synthetic and photographed scenes share
 one code path. Poses come from exact `c2w` inversion, initial points from back-projected
@@ -209,16 +252,16 @@ one code path. Poses come from exact `c2w` inversion, initial points from back-p
 
 `--skip-render` reuses existing renders; `--skip-train` stops after conversion and needs
 no CUDA. Output under `out/synthetic/<scene>/` (or `--root`): `render_static/`,
-`render_dynamic/`, `static/` (converted scene), `pretrain/` (checkpoint).
+`render_dynamic/`, `static/` (converted scene), `pretrain/` (checkpoint, `metrics.json`;
+`--pretrain-dir` for sweep checkpoints).
 
 ## Status
 
-gsplat 1.5.3 with torch 2.7.1 builds and trains on the GPU server (offline trainer,
-photographed test scene). All three synthetic scenes have been rendered, pre-trained
-(default strategy, 0.8–1.0 M Gaussians, holdout 35–37 dB) and run through both live
-variants on an RTX 3070. A step took 67–80 ms (full) and 32–40 ms (crop), over the 33 ms
-budget, hence the switch to 500k-Gaussian MCMC pre-training. On an A100 that still gave
-one step per timestep (full 111 ms, crop 15 ms); `--profile` showed SSIM taking 88 ms of
-the full step and a ~12 ms per-Gaussian floor. Current settings (200k Gaussians, SH 1,
-480×270, 24 fps, plain L1, no live adding) are for the preliminary results; not yet run.
-Held-out PSNR still lacks a no-update baseline.
+Final round (paper due 2027-01-08), on an RTX 3070 (8 GB); plan in
+`~/agentboard/2026-12-23_final-round-plan.md` and `2026-12-25_implementation-reply.md`.
+Implemented: depth supervision, cam4 tuning camera, object-free cam3 frames, scoring
+from cam3's poses for pre-training, fg/bg held-out metrics, static reference, profile
+per training size with peak memory, summary tables, and the scripts above. Not yet run
+on the GPU. Training size, fps, learning rates and depth weight are still to be chosen
+(profile, then `tune.sh`); the current defaults are placeholders. Earlier A100 numbers
+had no depth supervision and are obsolete.

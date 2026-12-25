@@ -1,20 +1,24 @@
 """Live trainer: keep a pre-trained model up to date with a scene that moves, in real time.
 
-Three fixed training cameras deliver one synchronized timestep every 1/fps seconds. The
-loop starts from a static pre-trained checkpoint (train.py on the scene's object-free
+Three fixed RGB-D training cameras deliver one synchronized timestep every 1/fps seconds.
+The loop starts from a static pre-trained checkpoint (train.py on the scene's object-free
 spiral) and, for each timestep:
 
-  1. copies the timestep's 3 images (and masks) host -> GPU
+  1. copies the timestep's 3 images, depth maps and masks host -> GPU
   2. takes as many optimization steps on that timestep as fit into the budget; each step
-     renders all 3 training views in one gsplat call, averages the loss, and makes one
-     update
+     renders all 3 training views (colour and depth) in one gsplat call, averages the
+     loss, and makes one update
   3. renders the held-out camera (cam3, never trained on) at its pose for the timestep
 
 Steps 1-3 together must fit into 1/fps seconds (41.7 ms at the default 24 fps). The
-number of steps that fit is the main result. Timesteps are simulated on the wall clock: timestep t
-arrives t/fps seconds after the start. If an iteration overruns, the timesteps that
-arrived meanwhile are skipped for good and the loop continues with the newest one. There
-is no replay of earlier timesteps: they show the moving parts where they no longer are.
+number of steps that fit is the main result. Timesteps are simulated on the wall clock:
+timestep t arrives t/fps seconds after the start. If an iteration overruns, the timesteps
+that arrived meanwhile are skipped for good and the loop continues with the newest one.
+There is no replay of earlier timesteps: they show the moving parts where they no longer
+are.
+
+The loss is L1 on colour plus --lambda-depth times L1 on depth (metres, pixels with a
+surface only); --lambda-dssim adds an SSIM term, off by default for speed.
 
 Two variants, differing only in the crop (--variant):
 
@@ -28,8 +32,16 @@ Two variants, differing only in the crop (--variant):
 In both, only Gaussians visible in a step's render are updated (SelectiveAdam) and touched
 by densification (strategies.LiveMCMC), so the crop really is the only difference.
 
-The held-out renders are kept and scored (PSNR, SSIM, whole image) after the run, so
-scoring is not part of the timed loop.
+The held-out renders are kept and scored after the run, so scoring is not part of the
+timed loop: PSNR and SSIM on the whole image, inside the held-out camera's exact
+foreground mask (fg) and outside it (bg). Only processed timesteps are scored.
+
+--heldout tuning renders and scores cam4 instead, a second panning camera used only to
+choose hyperparameters, so the reported camera never influences them.
+
+--static-reference scores the pre-trained model without any updates, from the same poses
+and against the same dynamic ground truth: the reference the live numbers are read
+against.
 
     python -m realtime_training.stream \\
         --data out/synthetic/room/render_dynamic \\
@@ -44,20 +56,28 @@ import json
 import math
 import os
 import statistics
+import subprocess
 import time
 from collections import deque
 
 import torch
+import torch.nn.functional as F
 
 from .common import require_cuda, save_comparison
-from .live_data import LiveSequence
-from .metrics import photometric_loss, psnr, ssim
+from .live_data import LiveSequence, depth_to_metres, read_meta
+from .metrics import depth_l1, photometric_loss, region_scores
 from .model import LRS, Splats, visible_mask
 from .strategies import LiveMCMC
 
+SCORES = ("psnr", "ssim", "psnr_fg", "ssim_fg", "psnr_bg", "ssim_bg")
 CSV_COLUMNS = ["timestep", "upload_ms", "n_steps", "step_ms", "optim_ms", "render_ms",
-               "total_ms", "crop_px", "heldout_psnr_db", "heldout_ssim", "n_gaussians",
-               "heldout_azimuth_deg"]
+               "total_ms", "crop_px", "heldout_psnr_db", "heldout_ssim",
+               "heldout_psnr_fg_db", "heldout_ssim_fg", "heldout_psnr_bg_db",
+               "heldout_ssim_bg", "heldout_fg_px", "n_gaussians", "heldout_azimuth_deg"]
+# CSV column of each score
+SCORE_COLUMN = {"psnr": "heldout_psnr_db", "ssim": "heldout_ssim",
+                "psnr_fg": "heldout_psnr_fg_db", "ssim_fg": "heldout_ssim_fg",
+                "psnr_bg": "heldout_psnr_bg_db", "ssim_bg": "heldout_ssim_bg"}
 
 
 def parse_args(argv=None):
@@ -69,7 +89,11 @@ def parse_args(argv=None):
     p.add_argument("--variant", choices=("full", "crop"), default="full")
     p.add_argument("--rep", type=int, default=0, help="repetition number, for the output path")
     p.add_argument("--out", default=None,
-                   help="output dir; defaults to out/<scene>/live/<variant>-rep<rep>")
+                   help="output dir; defaults to out/<scene>/live/<variant>-rep<rep> "
+                        "(+ -<camera> for --heldout other than cam3)")
+    p.add_argument("--heldout", default="heldout",
+                   help="panning camera to render and score: heldout (cam3, reported), "
+                        "tuning (cam4, hyperparameter choice only) or a camera name")
     p.add_argument("--fps", type=float, default=24,
                    help="capture and output rate; 0 = the render's own (30). Below the "
                         "render's rate each capture takes the nearest rendered frame")
@@ -87,9 +111,12 @@ def parse_args(argv=None):
                    help="extra multiplier on the position learning rate (also scales the "
                         "MCMC position noise)")
     p.add_argument("--noise-lr", type=float, default=5e5, help="MCMC position noise factor")
+    p.add_argument("--lambda-depth", type=float, default=0.1,
+                   help="weight of the depth L1 term (metres) in the live loss; 0 = colour "
+                        "only (depth is then not loaded)")
     p.add_argument("--lambda-dssim", type=float, default=0.0,
-                   help="SSIM weight in the live loss; 0 = plain L1. SSIM at 0.2 cost 88 ms "
-                        "of a 111 ms full-image step (A100, 960x540)")
+                   help="SSIM weight in the live loss; 0 = plain L1 (SSIM dominated the "
+                        "step time in the earlier profile)")
     p.add_argument("--scale", type=float, default=0.5,
                    help="image downscale at load, held-out scoring included; must match "
                         "the pre-training run (synthetic.py --scale)")
@@ -103,12 +130,19 @@ def parse_args(argv=None):
     p.add_argument("--max-frames", type=int, default=0, help="0 = all timesteps")
     p.add_argument("--save-renders", action="store_true",
                    help="write held-out ground truth | render, one PNG per timestep, after the run")
+    p.add_argument("--static-reference", action="store_true",
+                   help="no training: score the checkpoint as it is at every capture "
+                        "timestep, with the same metrics as a live run")
     p.add_argument("--workers", type=int, default=16, help="PNG decoding threads")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--profile", type=int, default=0, metavar="N",
                    help="instead of a live run: time each phase of N training steps for "
-                        "full and crop images, at the loaded resolution and half of it, with "
-                        "SSIM (0.2) and without; print a table, write profile.json, exit")
+                        "full and crop images at each --profile-sizes, with plain L1, "
+                        "with SSIM (0.2) and with the depth term; print a table, write "
+                        "profile.json, exit")
+    p.add_argument("--profile-sizes", default="480x270,960x540,1280x720,1920x1080",
+                   help="training image sizes for --profile, WxH, comma-separated; the "
+                        "data is loaded at full render size and downscaled")
     args = p.parse_args(argv)
     return args
 
@@ -135,6 +169,27 @@ def clock():
 
 def sync():
     torch.cuda.synchronize()
+
+
+def environment():
+    """GPU, driver and library versions for run.json (reproducibility)."""
+    import gsplat
+    try:
+        driver = subprocess.run(
+            ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
+            capture_output=True, text=True, timeout=10).stdout.split("\n")[0].strip()
+    except (OSError, subprocess.SubprocessError):
+        driver = ""
+    return {"gpu": torch.cuda.get_device_name(), "driver": driver or "unknown",
+            "cuda": torch.version.cuda, "torch": torch.__version__,
+            "gsplat": getattr(gsplat, "__version__", "unknown")}
+
+
+def peak_memory():
+    """Peak GPU memory since the last reset, in MiB: allocated by tensors, and reserved by
+    PyTorch's caching allocator (what nvidia-smi shows, minus the CUDA context)."""
+    return {"peak_allocated_mib": torch.cuda.max_memory_allocated() / 2**20,
+            "peak_reserved_mib": torch.cuda.max_memory_reserved() / 2**20}
 
 
 # ----------------------------------------------------------------------------- crop
@@ -185,71 +240,120 @@ def plan_crop(current, window, pad, W, H):
     return views, offsets, w, h
 
 
+def crop_views(views, offsets, w, h, vm_all, K_all, *images):
+    """Cut each view's crop out of per-view images [C, H, W(, 3)] and shift the
+    intrinsics to match. Returns (viewmats, Ks, *cropped images)."""
+    vms = vm_all[views]
+    Ks = K_all[views].clone()
+    off = torch.tensor(offsets, dtype=Ks.dtype, device=Ks.device)
+    Ks[:, 0, 2] -= off[:, 0]
+    Ks[:, 1, 2] -= off[:, 1]
+    cropped = [torch.stack([img[c, oy:oy + h, ox:ox + w]
+                            for c, (ox, oy) in zip(views, offsets)]) for img in images]
+    return (vms, Ks, *cropped)
+
+
+# ----------------------------------------------------------------------------- loss
+def live_loss(splats, live, vms, Ks, w, h, gts, gdepth, lambda_dssim, lambda_depth):
+    """Render the training views and compute the live loss. Returns (loss, vis)."""
+    if lambda_depth > 0:
+        pred, pdepth, _, info = splats.render_batch(vms, Ks, w, h, depth=True)
+    else:
+        pred, _, info = splats.render_batch(vms, Ks, w, h)
+    vis = visible_mask(info, splats.n)
+    loss, _, _ = photometric_loss(pred, gts, lambda_dssim)
+    if lambda_depth > 0:
+        loss = loss + lambda_depth * depth_l1(pdepth, gdepth)
+    return loss + live.regularizer(splats, vis), vis
+
+
 # ----------------------------------------------------------------------------- profile
 PHASES = ("render", "loss", "backward", "optimizer", "noise", "refine")
-PROFILE_SSIM = 0.2  # the "on" setting --profile compares against plain L1
+PROFILE_SSIM = 0.2  # the SSIM setting --profile compares against plain L1
+PROFILE_DEPTH = 0.1  # depth weight for --profile when --lambda-depth is 0
+
+
+def parse_sizes(text):
+    sizes = []
+    for item in text.split(","):
+        w, h = item.lower().split("x")
+        sizes.append((int(w), int(h)))
+    return sizes
 
 
 def profile(args, seq, dev, lr_mult):
-    """Where a live step's time goes. Not a live run: no clock, no budget, no scoring.
+    """Where a live step's time and memory go. Not a live run: no clock, no budget, no
+    scoring.
 
-    For each configuration, a fresh model from the checkpoint takes 3 untimed steps and
-    then args.profile timed ones on one mid-sequence timestep, with a CUDA sync after
-    every phase. `refine` is MCMC relocation + adding, timed only on refine steps (every
-    --refine-every); `noise` is the position noise every step gets. Scale 0.5 renders
-    the training views at half the loaded size (--scale) against ground truth
-    downscaled on the GPU.
+    The data is loaded at full render size around one mid-sequence timestep. For each
+    training size, variant and loss, a fresh model from the checkpoint takes 3 untimed
+    steps and then args.profile timed ones, with a CUDA sync after every phase. `refine`
+    is MCMC relocation + adding, timed only on refine steps (every --refine-every);
+    `noise` is the position noise every step gets. Ground truth is downscaled on the GPU
+    (colour by area, depth nearest). `heldout` is one held-out render at that size; `mem`
+    the peak GPU memory of the configuration (model, optimizer, one step), without the
+    held-out renders a live run keeps until scoring.
     """
-    import torch.nn.functional as F
-
     T, W, H = seq.T, seq.width, seq.height
-    t = T // 2
+    t = T - 1  # the window was loaded so that the profiled timestep is its last
     gt_full = seq.train_rgb[t].to(dev).float() / 255.0
-    boxes = [mask_boxes(seq.train_mask[i].to(dev)) for i in range(t, max(-1, t - 4), -1)]
+    depth_full = depth_to_metres(seq.train_depth[t].to(dev), seq.depth_scale)
+    boxes = [mask_boxes(seq.train_mask[i].to(dev)) for i in range(t, -1, -1)]
     views, offsets, cw, ch = plan_crop(boxes[0], boxes[1:], args.crop_pad, W, H)
     if not views:
-        raise SystemExit(f"timestep {t} has no foreground in any view; nothing to crop")
+        raise SystemExit("the profiled timestep has no foreground in any view; nothing to crop")
+    lam_depth = args.lambda_depth or PROFILE_DEPTH
+    losses = (("L1", 0.0, 0.0), ("L1+SSIM", PROFILE_SSIM, 0.0), ("L1+depth", 0.0, lam_depth))
 
-    def setup(variant, scale):
-        gts, vms, Ks = gt_full, seq.viewmats, seq.Ks.clone()
+    def setup(variant, size):
+        gts, dps, vms, Ks = gt_full, depth_full, seq.viewmats, seq.Ks.clone()
         w, h = W, H
         if variant == "crop":
-            gts = torch.stack([gt_full[c, oy:oy + ch, ox:ox + cw]
-                               for c, (ox, oy) in zip(views, offsets)])
-            vms, Ks = seq.viewmats[views], seq.Ks[views].clone()
-            off = torch.tensor(offsets, dtype=Ks.dtype, device=dev)
-            Ks[:, 0, 2] -= off[:, 0]
-            Ks[:, 1, 2] -= off[:, 1]
+            vms, Ks, gts, dps = crop_views(views, offsets, cw, ch, seq.viewmats, seq.Ks,
+                                           gt_full, depth_full)
             w, h = cw, ch
-        if scale != 1.0:
-            w, h = round(w * scale), round(h * scale)
+        sx, sy = size[0] / W, size[1] / H
+        if (sx, sy) != (1.0, 1.0):
+            w, h = max(1, round(w * sx)), max(1, round(h * sy))
             gts = F.interpolate(gts.permute(0, 3, 1, 2), size=(h, w), mode="area")
             gts = gts.permute(0, 2, 3, 1).contiguous()
-            Ks[:, :2] *= scale
-        return gts, vms, Ks, w, h
+            dps = F.interpolate(dps[:, None], size=(h, w), mode="nearest")[:, 0]
+            Ks[:, 0] *= sx
+            Ks[:, 1] *= sy
+        return gts, dps, vms, Ks, w, h
 
     results = []
-    print(f"profile: timestep {t}, crop {cw}x{ch} on {len(views)} views, "
+    print(f"profile: crop {cw}x{ch} on {len(views)} views at {W}x{H}, "
           f"{args.profile} timed steps per configuration", flush=True)
-    for variant in ("full", "crop"):
-        for scale in (1.0, 0.5):
-            for lam in (PROFILE_SSIM, 0.0):
-                gts, vms, Ks, w, h = setup(variant, scale)
+    for size in parse_sizes(args.profile_sizes):
+        held_K = seq.heldout_K.clone()
+        held_K[0] *= size[0] / W
+        held_K[1] *= size[1] / H
+        for variant in ("full", "crop"):
+            for loss_name, lam_ssim, lam_d in losses:
+                gts, dps, vms, Ks, w, h = setup(variant, size)
+                torch.cuda.empty_cache()
+                torch.cuda.reset_peak_memory_stats()
                 splats = Splats.from_checkpoint(args.init_from, dev, lr_mult=lr_mult,
                                                 selective=True)
                 cap = args.cap_max or splats.n
                 live = LiveMCMC(cap, refine_every=args.refine_every,
                                 noise_lr=args.noise_lr, device=dev)
                 times = {k: [] for k in PHASES}
-                totals = []
+                totals, held = [], []
                 for step in range(3 + args.profile):
                     timed = step >= 3
                     sync()
                     t0 = clock()
-                    pred, _, info = splats.render_batch(vms, Ks, w, h)
+                    if lam_d > 0:
+                        pred, pdepth, _, info = splats.render_batch(vms, Ks, w, h, depth=True)
+                    else:
+                        pred, _, info = splats.render_batch(vms, Ks, w, h)
                     sync(); t1 = clock()
                     vis = visible_mask(info, splats.n)
-                    loss, _, _ = photometric_loss(pred, gts, lam)
+                    loss, _, _ = photometric_loss(pred, gts, lam_ssim)
+                    if lam_d > 0:
+                        loss = loss + lam_d * depth_l1(pdepth, dps)
                     loss = loss + live.regularizer(splats, vis)
                     sync(); t2 = clock()
                     loss.backward()
@@ -264,41 +368,111 @@ def profile(args, seq, dev, lr_mult):
                             live._add(splats, vis)
                         sync(); t5 = clock()
                         live._noise(splats, vis, splats.means_lr() * live.noise_lr)
-                    sync(); t6 = clock()
+                        sync(); t6 = clock()
+                        splats.render(seq.heldout_viewmats[t], held_K, size[0], size[1])
+                        sync(); t7 = clock()
                     if not timed:
                         continue
                     for k, dt in zip(("render", "loss", "backward", "optimizer"),
                                      (t1 - t0, t2 - t1, t3 - t2, t4 - t3)):
                         times[k].append(dt)
                     times["noise"].append(t6 - t5)
+                    held.append(t7 - t6)
                     if refine:
                         times["refine"].append(t5 - t4)
                     else:
                         totals.append(t6 - t0)
                 med = {k: (statistics.median(v) * 1e3 if v else float("nan"))
                        for k, v in times.items()}
-                res = {"variant": variant, "scale": scale, "lambda_dssim": lam,
+                res = {"variant": variant, "train_size": f"{size[0]}x{size[1]}",
+                       "loss": loss_name, "lambda_dssim": lam_ssim, "lambda_depth": lam_d,
                        "size": f"{w}x{h}", "views": len(vms), "n_gaussians": splats.n,
                        "step_ms": statistics.median(totals) * 1e3 if totals else float("nan"),
-                       **{f"{k}_ms": v for k, v in med.items()}}
+                       **{f"{k}_ms": v for k, v in med.items()},
+                       "heldout_ms": statistics.median(held) * 1e3,
+                       **peak_memory()}
                 results.append(res)
+                print(f"  {res['train_size']:>9} {variant:4} {loss_name:8} "
+                      f"step {res['step_ms']:6.2f} ms", flush=True)
                 del splats, live
-                torch.cuda.empty_cache()
 
-    head = f"{'variant':7} {'scale':>5} {'ssim':>4} {'size':>9} {'step':>7} " + \
-        " ".join(f"{k:>9}" for k in PHASES)
+    head = (f"{'size':>9} {'variant':7} {'loss':8} {'pixels':>9} {'step':>7} "
+            + " ".join(f"{k:>9}" for k in PHASES) + f" {'heldout':>8} {'mem MiB':>8}")
     print(head)
     for r in results:
-        print(f"{r['variant']:7} {r['scale']:5.2f} {'on' if r['lambda_dssim'] > 0 else 'off':>4} "
-              f"{r['size']:>9} {r['step_ms']:7.2f} "
-              + " ".join(f"{r[k + '_ms']:9.2f}" for k in PHASES))
+        print(f"{r['train_size']:>9} {r['variant']:7} {r['loss']:8} {r['size']:>9} "
+              f"{r['step_ms']:7.2f} " + " ".join(f"{r[k + '_ms']:9.2f}" for k in PHASES)
+              + f" {r['heldout_ms']:8.2f} {r['peak_reserved_mib']:8.0f}")
     print("ms, medians. step = one non-refine step; refine adds on every "
-          f"{args.refine_every}th step.")
+          f"{args.refine_every}th step. mem = peak reserved GPU memory.")
     path = os.path.join(args.out, "profile.json")
     with open(path, "w") as fh:
-        json.dump({"checkpoint": args.init_from, "data": args.data, "timestep": t,
-                   "gpu": torch.cuda.get_device_name(dev), "results": results}, fh, indent=2)
+        json.dump({"checkpoint": args.init_from, "data": args.data,
+                   "render_size": f"{W}x{H}", **environment(), "results": results},
+                  fh, indent=2)
     print(f"wrote {path}")
+
+
+# ----------------------------------------------------------------------------- scoring
+def score_rows(rows, renders, seq, dev):
+    """Held-out scores per processed timestep, outside the timed loop."""
+    for r in rows:
+        t = r["timestep"]
+        pred = renders[t].float() / 255.0
+        gt = seq.heldout_rgb[t].to(dev).float() / 255.0
+        mask = seq.heldout_mask[t].to(dev) > 0
+        for k, v in region_scores(pred, gt, mask).items():
+            r[SCORE_COLUMN[k]] = v
+        r["heldout_fg_px"] = int(mask.sum().item())
+
+
+def nanmean(vals):
+    vals = [v for v in vals if not math.isnan(v)]
+    return statistics.fmean(vals) if vals else float("nan")
+
+
+def summarize(rows, T, budget):
+    """T = number of capture timesteps."""
+    def med(key, only_trained=False):
+        vals = [r[key] for r in rows if r["n_steps"] > 0 or not only_trained]
+        return statistics.median(vals) if vals else float("nan")
+
+    totals = sorted(r["total_ms"] for r in rows)
+    p99 = totals[min(len(totals) - 1, math.ceil(0.99 * len(totals)) - 1)] if totals else float("nan")
+    tail_from = T - max(1, math.ceil(T / 10))
+    tail = [r for r in rows if r["capture"] >= tail_from]
+    trained = sum(1 for r in rows if r["n_steps"] > 0)
+    out = {
+        "median_steps": med("n_steps"),
+        "median_step_ms": med("step_ms", only_trained=True),
+        "median_render_ms": med("render_ms"),
+        "median_upload_ms": med("upload_ms"),
+        "p99_total_ms": p99,
+        "overruns": sum(1 for r in rows if r["total_ms"] > budget * 1e3),
+        "share_processed": len(rows) / T,
+        "share_trained": trained / T,
+    }
+    # Quality: mean over the final tenth of the sequence, and over all processed
+    # timesteps. Foreground means skip timesteps where the object is out of view (NaN).
+    for k in SCORES:
+        col = SCORE_COLUMN[k]
+        out[f"final_decile_{k}"] = nanmean([r[col] for r in tail])
+        out[f"mean_{k}"] = nanmean([r[col] for r in rows])
+    out["final_decile_fg_timesteps"] = sum(1 for r in tail if r["heldout_fg_px"] > 0)
+    return out
+
+
+def write_csv(path, rows):
+    with open(path, "w", newline="") as fh:
+        wr = csv.DictWriter(fh, fieldnames=CSV_COLUMNS, extrasaction="ignore")
+        wr.writeheader()
+        for r in rows:
+            wr.writerow({k: (f"{v:.4f}" if isinstance(v, float) else v) for k, v in r.items()})
+
+
+def print_summary(summary):
+    print(" | ".join(f"{k} {v:.4g}" if isinstance(v, float) else f"{k} {v}"
+                     for k, v in summary.items()))
 
 
 # ----------------------------------------------------------------------------- run
@@ -309,7 +483,15 @@ def main(argv=None):
 
     print(f"loading {args.data} into host memory ...", flush=True)
     t_load = clock()
-    seq = LiveSequence(args.data, dev, args.scale, args.max_frames, args.workers)
+    if args.profile:
+        # Full render size, only the profiled timestep and the crop window before it.
+        T_all = read_meta(args.data)["num_frames"]
+        n = args.crop_window + 1
+        seq = LiveSequence(args.data, dev, 1.0, n, args.workers, args.heldout, depth=True,
+                           first=max(0, T_all // 2 - n + 1))
+    else:
+        seq = LiveSequence(args.data, dev, args.scale, args.max_frames, args.workers,
+                           args.heldout, depth=args.lambda_depth > 0)
     fps = args.fps or seq.fps
     budget = 1.0 / fps
     T, W, H = seq.T, seq.width, seq.height
@@ -318,7 +500,11 @@ def main(argv=None):
     ratio = seq.fps / fps
     n_capture = int((T - 1) / ratio + 1e-9) + 1
     if args.out is None:
-        run = "profile" if args.profile else f"{args.variant}-rep{args.rep}"
+        run = ("profile" if args.profile else
+               "static-reference" if args.static_reference else
+               f"{args.variant}-rep{args.rep}")
+        if seq.heldout_role != "heldout":
+            run += f"-{seq.heldout_name}"
         args.out = os.path.join("out", seq.scene, "live", run)
     os.makedirs(args.out, exist_ok=True)
 
@@ -330,41 +516,52 @@ def main(argv=None):
     live = LiveMCMC(cap_max, refine_every=args.refine_every, noise_lr=args.noise_lr,
                     device=dev)
     print(f"{T} timesteps x {seq.n_cams} cameras at {W}x{H}, {fps:g} fps "
-          f"(budget {budget * 1e3:.1f} ms) | host buffers {seq.nbytes() / 2**30:.2f} GB, "
+          f"(budget {budget * 1e3:.1f} ms) | held-out {seq.heldout_name} "
+          f"({seq.heldout_role}) | host buffers {seq.nbytes() / 2**30:.2f} GB, "
           f"loaded in {clock() - t_load:.0f}s | {n_init} Gaussians from {args.init_from} "
           f"(extent {splats.extent:.3f}, cap {cap_max}) | variant {args.variant}", flush=True)
 
     vm_all, K_all = seq.viewmats, seq.Ks
     held_K = seq.heldout_K
+    lam_depth = args.lambda_depth
 
     if args.profile:
         del splats, live
         profile(args, seq, dev, lr_mult)
         return
 
-    def train_step(step, gts, vms, Ks, w, h):
-        pred, _, info = splats.render_batch(vms, Ks, w, h)
-        vis = visible_mask(info, splats.n)
-        loss, _, _ = photometric_loss(pred, gts, args.lambda_dssim)
-        loss = loss + live.regularizer(splats, vis)
-        loss.backward()
-        splats.step(vis)
-        splats.zero_grad()
-        live.post_backward(splats, step, vis, splats.means_lr())
-
     def render_heldout(t):
         with torch.no_grad():
             out, _, _ = splats.render(seq.heldout_viewmats[t], held_K, W, H)
             return (out.clamp(0, 1) * 255).round().to(torch.uint8)
 
+    if args.static_reference:
+        static_reference(args, seq, dev, splats, render_heldout, n_capture, ratio, fps,
+                         budget)
+        return
+
+    def train_step(step, gts, gdepth, vms, Ks, w, h):
+        loss, vis = live_loss(splats, live, vms, Ks, w, h, gts, gdepth,
+                              args.lambda_dssim, lam_depth)
+        loss.backward()
+        splats.step(vis)
+        splats.zero_grad()
+        live.post_backward(splats, step, vis, splats.means_lr())
+
     # --- warm-up: compile kernels and seed the estimates. No data is used and nothing is
     # updated: the loss compares the render with itself and the gradients are discarded.
+    torch.cuda.reset_peak_memory_stats()
     est_step = Estimate(args.margin)
     est_render = Estimate(args.margin)
     for _ in range(max(1, args.warmup)):
         s0 = clock()
-        pred, _, _ = splats.render_batch(vm_all, K_all, W, H)
-        loss, _, _ = photometric_loss(pred, pred.detach(), args.lambda_dssim)
+        if lam_depth > 0:
+            pred, pdepth, _, _ = splats.render_batch(vm_all, K_all, W, H, depth=True)
+            loss = depth_l1(pdepth, pdepth.detach())
+        else:
+            pred, _, _ = splats.render_batch(vm_all, K_all, W, H)
+            loss = 0.0
+        loss = loss + photometric_loss(pred, pred.detach(), args.lambda_dssim)[0]
         (loss * 0).backward()
         splats.zero_grad()
         sync()
@@ -403,30 +600,28 @@ def main(argv=None):
             continue
         t = min(T - 1, round(k * ratio))  # render frame of this capture
 
-        # --- 1. upload: the newest timestep's images (and masks) host -> GPU
+        # --- 1. upload: the newest timestep's images, depth and masks host -> GPU
         it0 = clock()
         rgb = seq.train_rgb[t].to(dev, non_blocking=True)
         mask = seq.train_mask[t].to(dev, non_blocking=True)
+        raw_depth = (seq.train_depth[t].to(dev, non_blocking=True)
+                     if seq.train_depth is not None else None)
         sync()
         upload = clock() - it0
 
         # --- 2. train on it for as long as the budget allows
         o0 = clock()
         gt = rgb.float() / 255.0  # [C, H, W, 3]
+        gdepth = (depth_to_metres(raw_depth, seq.depth_scale)
+                  if raw_depth is not None else gt[..., 0])  # [C, H, W]
         boxes = None
         views, w, h = list(range(seq.n_cams)), W, H
-        gts, vms, Ks = gt, vm_all, K_all
+        gts, gds, vms, Ks = gt, gdepth, vm_all, K_all
         if args.variant == "crop":
             boxes = mask_boxes(mask)
             views, offsets, w, h = plan_crop(boxes, list(window), args.crop_pad, W, H)
             if views:
-                gts = torch.stack([gt[c, oy:oy + h, ox:ox + w]
-                                   for c, (ox, oy) in zip(views, offsets)])
-                vms = vm_all[views]
-                Ks = K_all[views].clone()
-                off = torch.tensor(offsets, dtype=Ks.dtype, device=dev)
-                Ks[:, 0, 2] -= off[:, 0]
-                Ks[:, 1, 2] -= off[:, 1]
+                vms, Ks, gts, gds = crop_views(views, offsets, w, h, vm_all, K_all, gt, gdepth)
 
         step_times = []
         if views:
@@ -437,7 +632,7 @@ def main(argv=None):
                         and clock() - it0 + est + est_render.value() > budget):
                     break
                 s0 = clock()
-                train_step(step, gts, vms, Ks, w, h)
+                train_step(step, gts, gds, vms, Ks, w, h)
                 sync()
                 dt = clock() - s0
                 (est_refine if refine else est_step).add(dt)
@@ -470,14 +665,10 @@ def main(argv=None):
             "heldout_azimuth_deg": seq.heldout_azimuth[t],
         })
     wall = clock() - start
+    memory = peak_memory()  # training loop incl. the held-out renders kept for scoring
 
     # --- scoring, outside the timed loop
-    for r in rows:
-        t = r["timestep"]
-        pred = renders[t].float() / 255.0
-        gt = seq.heldout_rgb[t].to(dev).float() / 255.0
-        r["heldout_psnr_db"] = psnr(pred, gt)
-        r["heldout_ssim"] = ssim(pred, gt).item()
+    score_rows(rows, renders, seq, dev)
 
     if args.save_renders:
         # One image per timestep up to the last processed one, ground truth | render. A
@@ -494,21 +685,15 @@ def main(argv=None):
                             latest.float() / 255.0)
 
     csv_path = os.path.join(args.out, "live.csv")
-    with open(csv_path, "w", newline="") as fh:
-        wr = csv.DictWriter(fh, fieldnames=CSV_COLUMNS, extrasaction="ignore")
-        wr.writeheader()
-        for r in rows:
-            wr.writerow({k: (f"{v:.4f}" if isinstance(v, float) else v) for k, v in r.items()})
-
+    write_csv(csv_path, rows)
     summary = summarize(rows, n_capture, budget)
-    print(" | ".join(f"{k} {v:.4g}" if isinstance(v, float) else f"{k} {v}"
-                     for k, v in summary.items()))
+    print_summary(summary)
     torch.save(splats.state_dict(), os.path.join(args.out, "splats.pt"))
 
-    import gsplat
     run = {
         "scene": seq.scene, "variant": args.variant, "rep": args.rep, "seed": args.seed,
         "data": args.data, "init_from": args.init_from,
+        "heldout_camera": seq.heldout_name, "heldout_role": seq.heldout_role,
         "fps": fps, "render_fps": seq.fps, "budget_ms": budget * 1e3,
         "timesteps": n_capture, "render_frames": T,
         "width": W, "height": H, "scale": args.scale, "training_cameras": seq.names,
@@ -519,15 +704,18 @@ def main(argv=None):
         "init_gaussians": n_init, "final_gaussians": splats.n, "cap_max": cap_max,
         "extent": splats.extent,
         "learning_rates": {k: o.param_groups[0]["lr"] for k, o in splats.opts.items()},
+        "lr_mult": args.lr_mult, "means_lr_mult": args.means_lr_mult,
         "optimizer": "gsplat SelectiveAdam (visible Gaussians only), state reset at load",
         "densification": {"kind": "LiveMCMC (visible Gaussians only)",
                           "refine_every": args.refine_every, "noise_lr": args.noise_lr,
                           "grow_rate": live.grow_rate, "min_opacity": live.min_opacity,
                           "opacity_reg": live.opacity_reg, "scale_reg": live.scale_reg},
-        "lambda_dssim": args.lambda_dssim, "min_steps": args.min_steps,
+        "loss": "L1 colour + lambda_depth * L1 depth (m, valid pixels)"
+                + (" + SSIM" if args.lambda_dssim > 0 else ""),
+        "lambda_depth": lam_depth, "lambda_dssim": args.lambda_dssim,
+        "min_steps": args.min_steps,
         "margin": args.margin, "total_steps": step, "wall_s": wall,
-        "gpu": torch.cuda.get_device_name(), "torch": torch.__version__,
-        "gsplat": getattr(gsplat, "__version__", "unknown"),
+        **environment(), **memory,
         "summary": summary,
     }
     with open(os.path.join(args.out, "run.json"), "w") as fh:
@@ -535,31 +723,38 @@ def main(argv=None):
     print(f"wrote {csv_path}, run.json and splats.pt to {args.out}")
 
 
-def summarize(rows, T, budget):
-    """T = number of capture timesteps."""
-    def med(key, only_trained=False):
-        vals = [r[key] for r in rows if r["n_steps"] > 0 or not only_trained]
-        return statistics.median(vals) if vals else float("nan")
-
-    totals = sorted(r["total_ms"] for r in rows)
-    p99 = totals[min(len(totals) - 1, math.ceil(0.99 * len(totals)) - 1)] if totals else float("nan")
-    tail_from = T - max(1, math.ceil(T / 10))
-    tail = [r for r in rows if r["capture"] >= tail_from]
-    trained = sum(1 for r in rows if r["n_steps"] > 0)
-    return {
-        "median_steps": med("n_steps"),
-        "median_step_ms": med("step_ms", only_trained=True),
-        "median_render_ms": med("render_ms"),
-        "median_upload_ms": med("upload_ms"),
-        "p99_total_ms": p99,
-        "overruns": sum(1 for r in rows if r["total_ms"] > budget * 1e3),
-        "share_processed": len(rows) / T,
-        "share_trained": trained / T,
-        "final_decile_psnr_db": (statistics.fmean(r["heldout_psnr_db"] for r in tail)
-                                 if tail else float("nan")),
-        "final_decile_ssim": (statistics.fmean(r["heldout_ssim"] for r in tail)
-                              if tail else float("nan")),
-    }
+def static_reference(args, seq, dev, splats, render_heldout, n_capture, ratio, fps, budget):
+    """The pre-trained model without any live update, rendered at every capture
+    timestep's held-out pose and scored like a live run. Not timed."""
+    renders, rows = {}, []
+    for k in range(n_capture):
+        t = min(seq.T - 1, round(k * ratio))
+        renders[t] = render_heldout(t)
+        rows.append({"timestep": t, "capture": k, "upload_ms": 0.0, "n_steps": 0,
+                     "step_ms": 0.0, "optim_ms": 0.0, "render_ms": 0.0, "total_ms": 0.0,
+                     "crop_px": 0, "n_gaussians": splats.n,
+                     "heldout_azimuth_deg": seq.heldout_azimuth[t]})
+    score_rows(rows, renders, seq, dev)
+    if args.save_renders:
+        for t, img in renders.items():
+            gt = seq.heldout_rgb[t].to(dev).float() / 255.0
+            save_comparison(os.path.join(args.out, "heldout", f"{t:06d}.png"), gt,
+                            img.float() / 255.0)
+    csv_path = os.path.join(args.out, "live.csv")
+    write_csv(csv_path, rows)
+    summary = summarize(rows, n_capture, budget)
+    summary = {k: v for k, v in summary.items()
+               if k.startswith(("final_decile", "mean_")) or k == "share_processed"}
+    print_summary(summary)
+    run = {"scene": seq.scene, "variant": "static-reference", "data": args.data,
+           "init_from": args.init_from, "heldout_camera": seq.heldout_name,
+           "heldout_role": seq.heldout_role, "fps": fps, "render_fps": seq.fps,
+           "timesteps": n_capture, "width": seq.width, "height": seq.height,
+           "scale": args.scale, "n_gaussians": splats.n, **environment(),
+           "summary": summary}
+    with open(os.path.join(args.out, "run.json"), "w") as fh:
+        json.dump(run, fh, indent=2)
+    print(f"wrote {csv_path} and run.json to {args.out}")
 
 
 if __name__ == "__main__":

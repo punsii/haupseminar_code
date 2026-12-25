@@ -12,7 +12,9 @@ Three stages, matching the experiment design:
      *without* it, plus the panning held-out camera cam3. rgbd_synth emits all of it from
      one pass: cam{i}/rgb/NNNNNN.png has the dynamic part, cam{i}/static_rgb.png is the
      same viewpoint with it removed, cam{i}/mask/ marks its pixels.
-  3. Static pre-training on stage 1, via the ordinary offline trainer.
+  3. Static pre-training on all stage-1 views, via the ordinary offline trainer, scored
+     from the held-out camera cam3's 240 poses on the object-free scene (stage 2's
+     cam3/static_rgb/). Those poses never enter training or the initial point cloud.
 
     python -m realtime_training.synthetic --scene room --steps 30000
 
@@ -52,8 +54,9 @@ def parse_args(argv=None):
     p.add_argument("--scene", choices=("room", "mannequin", "street"), default="room")
     p.add_argument("--root", default=None,
                    help="where every stage writes; defaults to out/synthetic/<scene>")
-    p.add_argument("--width", type=int, default=960)
-    p.add_argument("--height", type=int, default=540)
+    p.add_argument("--width", type=int, default=1920,
+                   help="render width; training sizes are downscaled from it (--scale)")
+    p.add_argument("--height", type=int, default=1080)
     p.add_argument("--orbit-views", type=int, default=72,
                    help="static background viewpoints; cost scales with this x resolution")
     p.add_argument("--frames", type=int, default=240, help="timesteps for the dynamic pass")
@@ -61,21 +64,29 @@ def parse_args(argv=None):
     p.add_argument("--workers", type=int, default=0, help="0 = rgbd_synth's default")
     p.add_argument("--point-stride", type=int, default=8,
                    help="depth pixel stride when back-projecting the initial point cloud")
-    p.add_argument("--max-points", type=int, default=PRETRAIN_CAP // 2,
-                   help="initial point cloud size (random subset); must stay below the "
-                        "MCMC cap, which never removes Gaussians")
+    p.add_argument("--cap-max", type=int, default=PRETRAIN_CAP,
+                   help="Gaussian count of the pre-trained model (MCMC cap)")
+    p.add_argument("--max-points", type=int, default=0,
+                   help="initial point cloud size (random subset); 0 = half of --cap-max. "
+                        "Must stay below the cap: MCMC never removes Gaussians")
     p.add_argument("--steps", type=int, default=30_000, help="pre-training steps")
     p.add_argument("--scale", type=float, default=0.5,
                    help="pre-training image downscale (renders stay at --width x --height); "
-                        "must match stream.py --scale")
+                        "must match stream.py --scale. 0.5 of 1920x1080 = 960x540")
     p.add_argument("--strategy", choices=("default", "mcmc"), default="mcmc",
-                   help=f"densification; mcmc keeps the model at {PRETRAIN_CAP:,} Gaussians")
-    p.add_argument("--holdout", type=int, default=8)
+                   help="densification; mcmc keeps the model at --cap-max Gaussians")
+    p.add_argument("--holdout", type=int, default=0,
+                   help="every Nth spiral view excluded from training; 0 = train on all. "
+                        "The score that counts comes from cam3's poses instead")
+    p.add_argument("--pretrain-dir", default="pretrain",
+                   help="checkpoint directory under --root (sweeps use one per setting)")
     p.add_argument("--skip-render", action="store_true", help="reuse renders already in --root")
     p.add_argument("--skip-train", action="store_true", help="generate and convert only")
     args = p.parse_args(argv)
     if args.root is None:
         args.root = os.path.join("out", "synthetic", args.scene)
+    if not args.max_points:
+        args.max_points = args.cap_max // 2
     return args
 
 
@@ -134,18 +145,20 @@ def main(argv=None):
 
     # --- 3. static pre-training
     from . import train
+    pretrain = os.path.join(args.root, args.pretrain_dir)
     train.main([
         "--data", static_scene,
-        "--out", os.path.join(args.root, "pretrain"),
+        "--out", pretrain,
         "--steps", str(args.steps),
         "--scale", str(args.scale),
         "--strategy", args.strategy,
-        "--cap-max", str(PRETRAIN_CAP),
+        "--cap-max", str(args.cap_max),
         "--sh-degree", str(PRETRAIN_SH_DEGREE),
         "--holdout", str(args.holdout),
+        "--eval-pan", dynamic_render,
     ])
 
-    print(f"\npre-trained checkpoint: {os.path.join(args.root, 'pretrain', 'splats.pt')}")
+    print(f"\npre-trained checkpoint: {os.path.join(pretrain, 'splats.pt')}")
     print(f"dynamic sequence ready for live training: {dynamic_render}")
     print(f"total {time.time() - t0:.0f}s")
 

@@ -49,3 +49,29 @@ def evaluate(splats, images, idxs, out_dir=None, tag=""):
         if out_dir:
             save_comparison(os.path.join(out_dir, f"{tag}{k:05d}.png"), gt, pred)
     return sum(ps) / len(ps), sum(ss) / len(ss)
+
+
+@torch.no_grad()
+def evaluate_pan(splats, root, which, width, height, device):
+    """Score a model from every pose of a panning camera (rgbd_synth.py --mode full)
+    against that camera's frames without the dynamic part (static_rgb/). The poses never
+    enter training or the initial point cloud, so this is an unbiased static score.
+    Returns a dict with mean PSNR/SSIM and the per-frame values."""
+    from .live_data import read_meta, read_pan
+    meta = read_meta(root)
+    scale = width / meta["width"]
+    pan = read_pan(root, which, scale, kinds=("static_rgb",))
+    if (pan["width"], pan["height"]) != (width, height):
+        raise ValueError(f"{root}: renders at {meta['width']}x{meta['height']} do not "
+                         f"scale to the training size {width}x{height}")
+    K = pan["K"].to(device)
+    ps, ss = [], []
+    for i in range(len(pan["azimuth"])):
+        pred, _, _ = splats.render(pan["viewmats"][i].to(device), K, width, height)
+        gt = pan["static_rgb"][i].to(device).float() / 255.0
+        pred = pred.clamp(0, 1)
+        ps.append(psnr(pred, gt))
+        ss.append(ssim(pred, gt).item())
+    return {"camera": pan["name"], "role": pan["role"], "frames": len(ps),
+            "psnr_db": sum(ps) / len(ps), "ssim": sum(ss) / len(ss),
+            "per_frame_psnr_db": ps, "per_frame_ssim": ss}

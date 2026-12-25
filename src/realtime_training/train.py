@@ -13,13 +13,14 @@ schedule rather than a bug. Run it first on any new scene.
         --data /srv2/menhart/rt3dgs/data/scene2/undistorted --steps 30000
 """
 import argparse
+import json
 import os
 import time
 
 import torch
 
 from .colmap import holdout_split, load_scene, scene_name
-from .common import evaluate, require_cuda
+from .common import evaluate, evaluate_pan, require_cuda
 from .dataset import Images
 from .metrics import photometric_loss
 from .model import Splats, means_lr_at
@@ -47,6 +48,13 @@ def parse_args(argv=None):
                    help="how view-dependent colours may be, 0 = flat colour per Gaussian")
     p.add_argument("--absgrad", action="store_true",
                    help="judge where to add detail using unsigned gradients")
+    p.add_argument("--eval-pan", default=None, metavar="DIR",
+                   help="also score the final model from a panning camera's poses in this "
+                        "dynamic render (rgbd_synth.py --mode full), against its frames "
+                        "without the dynamic part (static_rgb/)")
+    p.add_argument("--eval-pan-camera", default="heldout",
+                   help="which panning camera --eval-pan uses: role or name (default: "
+                        "the held-out camera, cam3)")
     p.add_argument("--eval-every", type=int, default=2000,
                    help="score the held-out photos this often, 0 = only at the end")
     p.add_argument("--log-every", type=int, default=100)
@@ -114,9 +122,25 @@ def main(argv=None):
     tr_ps, tr_ss = evaluate(splats, images, train_idx[: len(test_idx) or 8])
     print(f"final | holdout PSNR {ps:5.2f} dB SSIM {ss:.4f} "
           f"| train-subset PSNR {tr_ps:5.2f} dB SSIM {tr_ss:.4f} | {splats.n} gaussians")
+    metrics = {
+        "steps": args.steps, "strategy": args.strategy, "n_gaussians": splats.n,
+        "sh_degree": splats.sh_degree, "width": images.width, "height": images.height,
+        "scale": args.scale, "train_views": len(train_idx),
+        "holdout_views": len(test_idx), "holdout_psnr_db": ps, "holdout_ssim": ss,
+        "train_subset_psnr_db": tr_ps, "train_subset_ssim": tr_ss,
+        "train_s": time.perf_counter() - t0,
+    }
+    if args.eval_pan:
+        pan = evaluate_pan(splats, args.eval_pan, args.eval_pan_camera,
+                           images.width, images.height, dev)
+        print(f"final | {pan['camera']} poses on the static scene ({pan['frames']} frames): "
+              f"PSNR {pan['psnr_db']:5.2f} dB SSIM {pan['ssim']:.4f}")
+        metrics["pan"] = pan
 
     torch.save(splats.state_dict(), os.path.join(args.out, "splats.pt"))
-    print(f"wrote {os.path.join(args.out, 'splats.pt')}")
+    with open(os.path.join(args.out, "metrics.json"), "w") as fh:
+        json.dump(metrics, fh, indent=2)
+    print(f"wrote {os.path.join(args.out, 'splats.pt')} and metrics.json")
 
 
 if __name__ == "__main__":
