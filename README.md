@@ -131,9 +131,12 @@ Live trainer (`stream`):
 | Option | Default | |
 |---|---|---|
 | `--variant` | `full` | `full`: whole images; `crop`: mask-box crops |
-| `--lambda-depth` | `0.1` | weight of the depth L1 term (metres); `0` = colour only, depth not loaded. Placeholder until tuning |
+| `--lambda-depth` | `0.1` | weight of the depth L1 term (metres); `0` = colour only, depth not loaded unless seeding or carving. Placeholder until tuning |
 | `--heldout` | `heldout` | panning camera to render and score: `heldout` (cam3, reported) or `tuning` (cam4) |
 | `--static-reference` | off | no training: score the checkpoint as it is, same metrics |
+| `--seed-points` | `0` | per timestep, place up to N Gaussians on foreground pixels the render does not explain yet, back-projected from the measured depth; reuses the lowest-opacity Gaussians (`depth_seed.py`) |
+| `--carve` | off | per timestep, switch off Gaussians clearly in front of the measured depth near the current and recent foreground masks (trails, floaters) |
+| `--steps-per-frame` | `0` | diagnostic, not real time: exactly N steps per timestep, no clock or budget |
 | `--fps` | `24` | capture/output rate, budget = 1/fps; below the render's 30 fps each capture takes the nearest rendered frame |
 | `--scale` | `0.5` | image downscale at load (960×540 of the 1920×1080 renders), held-out scoring included; must match pre-training |
 | `--lambda-dssim` | `0` | SSIM weight in the live loss; off by default (it dominated the step time) |

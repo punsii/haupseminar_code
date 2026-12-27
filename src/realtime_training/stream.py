@@ -39,6 +39,12 @@ foreground mask (fg) and outside it (bg). Only processed timesteps are scored.
 --heldout tuning renders and scores cam4 instead, a second panning camera used only to
 choose hyperparameters, so the reported camera never influences them.
 
+--seed-points N and --carve use the measured depth to add the moving object directly
+and to clear its trails (see depth_seed.py). Both are off by default.
+
+--steps-per-frame N is a diagnostic, not a live run: every timestep gets exactly N steps,
+with no clock and no budget. It shows what the training can reach when time is no limit.
+
 --static-reference scores the pre-trained model without any updates, from the same poses
 and against the same dynamic ground truth: the reference the live numbers are read
 against.
@@ -64,6 +70,7 @@ import torch
 import torch.nn.functional as F
 
 from .common import require_cuda, save_comparison
+from . import depth_seed
 from .live_data import LiveSequence, depth_to_metres, read_meta
 from .metrics import depth_l1, photometric_loss, region_scores
 from .model import LRS, Splats, visible_mask
@@ -73,7 +80,8 @@ SCORES = ("psnr", "ssim", "psnr_fg", "ssim_fg", "psnr_bg", "ssim_bg")
 CSV_COLUMNS = ["timestep", "upload_ms", "n_steps", "step_ms", "optim_ms", "render_ms",
                "total_ms", "crop_px", "heldout_psnr_db", "heldout_ssim",
                "heldout_psnr_fg_db", "heldout_ssim_fg", "heldout_psnr_bg_db",
-               "heldout_ssim_bg", "heldout_fg_px", "n_gaussians", "heldout_azimuth_deg"]
+               "heldout_ssim_bg", "heldout_fg_px", "n_gaussians", "heldout_azimuth_deg",
+               "carved", "seeded", "seed_ms"]
 # CSV column of each score
 SCORE_COLUMN = {"psnr": "heldout_psnr_db", "ssim": "heldout_ssim",
                 "psnr_fg": "heldout_psnr_fg_db", "ssim_fg": "heldout_ssim_fg",
@@ -114,12 +122,21 @@ def parse_args(argv=None):
     p.add_argument("--lambda-depth", type=float, default=0.1,
                    help="weight of the depth L1 term (metres) in the live loss; 0 = colour "
                         "only (depth is then not loaded)")
+    p.add_argument("--seed-points", type=int, default=0, metavar="N",
+                   help="per timestep, place up to N Gaussians on foreground pixels the "
+                        "render does not explain yet, from the measured depth (0 = off)")
+    p.add_argument("--carve", action="store_true",
+                   help="per timestep, switch off Gaussians in front of the measured "
+                        "depth near the foreground (trails, floaters)")
     p.add_argument("--lambda-dssim", type=float, default=0.0,
                    help="SSIM weight in the live loss; 0 = plain L1 (SSIM dominated the "
                         "step time in the earlier profile)")
     p.add_argument("--scale", type=float, default=0.5,
                    help="image downscale at load, held-out scoring included; must match "
                         "the pre-training run (synthetic.py --scale)")
+    p.add_argument("--steps-per-frame", type=int, default=0, metavar="N",
+                   help="diagnostic, not real time: exactly N steps on every timestep, "
+                        "no clock, no budget, nothing skipped (0 = live run)")
     p.add_argument("--min-steps", type=int, default=1,
                    help="steps per timestep even when over budget (overruns get logged)")
     p.add_argument("--margin", type=float, default=1.15,
@@ -254,17 +271,22 @@ def crop_views(views, offsets, w, h, vm_all, K_all, *images):
 
 
 # ----------------------------------------------------------------------------- loss
-def live_loss(splats, live, vms, Ks, w, h, gts, gdepth, lambda_dssim, lambda_depth):
-    """Render the training views and compute the live loss. Returns (loss, vis)."""
-    if lambda_depth > 0:
-        pred, pdepth, _, info = splats.render_batch(vms, Ks, w, h, depth=True)
+def live_loss(splats, live, vms, Ks, w, h, gts, gdepth, lambda_dssim, lambda_depth,
+              want_depth=False):
+    """Render the training views and compute the live loss. Returns (loss, vis, aux);
+    aux is (depth, alpha) of the render, detached, if want_depth, else None."""
+    aux = None
+    if lambda_depth > 0 or want_depth:
+        pred, pdepth, alpha, info = splats.render_batch(vms, Ks, w, h, depth=True)
+        if want_depth:
+            aux = (pdepth.detach(), alpha.detach())
     else:
         pred, _, info = splats.render_batch(vms, Ks, w, h)
     vis = visible_mask(info, splats.n)
     loss, _, _ = photometric_loss(pred, gts, lambda_dssim)
     if lambda_depth > 0:
         loss = loss + lambda_depth * depth_l1(pdepth, gdepth)
-    return loss + live.regularizer(splats, vis), vis
+    return loss + live.regularizer(splats, vis), vis, aux
 
 
 # ----------------------------------------------------------------------------- profile
@@ -491,7 +513,8 @@ def main(argv=None):
                            first=max(0, T_all // 2 - n + 1))
     else:
         seq = LiveSequence(args.data, dev, args.scale, args.max_frames, args.workers,
-                           args.heldout, depth=args.lambda_depth > 0)
+                           args.heldout,
+                           depth=args.lambda_depth > 0 or args.seed_points > 0 or args.carve)
     fps = args.fps or seq.fps
     budget = 1.0 / fps
     T, W, H = seq.T, seq.width, seq.height
@@ -540,13 +563,14 @@ def main(argv=None):
                          budget)
         return
 
-    def train_step(step, gts, gdepth, vms, Ks, w, h):
-        loss, vis = live_loss(splats, live, vms, Ks, w, h, gts, gdepth,
-                              args.lambda_dssim, lam_depth)
+    def train_step(step, gts, gdepth, vms, Ks, w, h, want_depth=False):
+        loss, vis, aux = live_loss(splats, live, vms, Ks, w, h, gts, gdepth,
+                                   args.lambda_dssim, lam_depth, want_depth)
         loss.backward()
         splats.step(vis)
         splats.zero_grad()
         live.post_backward(splats, step, vis, splats.means_lr())
+        return aux
 
     # --- warm-up: compile kernels and seed the estimates. No data is used and nothing is
     # updated: the loss compares the render with itself and the gradients are discarded.
@@ -589,8 +613,9 @@ def main(argv=None):
     step = 0
     last = -1
     start = clock()
+    fixed = args.steps_per_frame
     while True:
-        k = int((clock() - start) * fps)
+        k = last + 1 if fixed else int((clock() - start) * fps)
         if k >= n_capture:
             break
         if k <= last:  # this timestep is done; wait for the next one to arrive
@@ -616,28 +641,47 @@ def main(argv=None):
                   if raw_depth is not None else gt[..., 0])  # [C, H, W]
         boxes = None
         views, w, h = list(range(seq.n_cams)), W, H
-        gts, gds, vms, Ks = gt, gdepth, vm_all, K_all
-        if args.variant == "crop":
+        gts, gds, gms, vms, Ks = gt, gdepth, mask, vm_all, K_all
+        if args.variant == "crop" or args.carve:
             boxes = mask_boxes(mask)
+        carved = seeded = 0
+        seed_s = 0.0
+        if args.carve:
+            s0 = clock()
+            rects = depth_seed.region_rects(boxes, list(window), args.crop_pad, W, H)
+            carved = depth_seed.carve(splats, gdepth, vm_all, K_all, rects, live.min_opacity)
+            seed_s += clock() - s0
+        if args.variant == "crop":
             views, offsets, w, h = plan_crop(boxes, list(window), args.crop_pad, W, H)
             if views:
-                vms, Ks, gts, gds = crop_views(views, offsets, w, h, vm_all, K_all, gt, gdepth)
+                vms, Ks, gts, gds, gms = crop_views(views, offsets, w, h, vm_all, K_all,
+                                                    gt, gdepth, mask)
 
         step_times = []
         if views:
             while True:
                 refine = live.is_refine_step(step)
                 est = (est_refine if refine else est_step).value()
-                if (len(step_times) >= args.min_steps
+                if fixed:
+                    if len(step_times) >= fixed:
+                        break
+                elif (len(step_times) >= args.min_steps
                         and clock() - it0 + est + est_render.value() > budget):
                     break
+                first_seed = args.seed_points > 0 and not step_times
                 s0 = clock()
-                train_step(step, gts, gds, vms, Ks, w, h)
+                aux = train_step(step, gts, gds, vms, Ks, w, h, want_depth=first_seed)
                 sync()
                 dt = clock() - s0
                 (est_refine if refine else est_step).add(dt)
                 step_times.append(dt)
                 step += 1
+                if first_seed:  # after the first step, from that step's render
+                    s0 = clock()
+                    seeded = len(depth_seed.seed(splats, args.seed_points, gts, gds, gms,
+                                                 aux[0], aux[1], vms, Ks))
+                    sync()
+                    seed_s += clock() - s0
         optim = clock() - o0
 
         # --- 3. held-out render at this timestep's pose (scored after the run)
@@ -663,6 +707,7 @@ def main(argv=None):
             "crop_px": w * h if (views and args.variant == "crop") else (W * H if views else 0),
             "n_gaussians": splats.n,
             "heldout_azimuth_deg": seq.heldout_azimuth[t],
+            "carved": carved, "seeded": seeded, "seed_ms": seed_s * 1e3,
         })
     wall = clock() - start
     memory = peak_memory()  # training loop incl. the held-out renders kept for scoring
@@ -713,7 +758,15 @@ def main(argv=None):
         "loss": "L1 colour + lambda_depth * L1 depth (m, valid pixels)"
                 + (" + SSIM" if args.lambda_dssim > 0 else ""),
         "lambda_depth": lam_depth, "lambda_dssim": args.lambda_dssim,
-        "min_steps": args.min_steps,
+        "min_steps": args.min_steps, "steps_per_frame": fixed,
+        "seed_points": args.seed_points, "carve": args.carve,
+        "depth_seed": {k: getattr(depth_seed, k) for k in (
+            "SEED_OPACITY", "DEPTH_TOL", "ALPHA_MIN", "CARVE_REL", "CARVE_ABS",
+            "CARVE_WINDOW")},
+        "total_carved": sum(r["carved"] for r in rows),
+        "total_seeded": sum(r["seeded"] for r in rows),
+        "timing": ("not real time: fixed steps per timestep, no budget" if fixed
+                   else "real time, lockstep budget"),
         "margin": args.margin, "total_steps": step, "wall_s": wall,
         **environment(), **memory,
         "summary": summary,
