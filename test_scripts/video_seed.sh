@@ -18,8 +18,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 export PYTHONWARNINGS="${PYTHONWARNINGS:-ignore:TORCH_CUDA_ARCH_LIST}"
 
-SEEDS=${SEEDS:-1500}
-SIZE=${SIZE:-8}
+SEED_POINTS=${SEED_POINTS:-1500}
+SEED_SIZE=${SEED_SIZE:-8}  # not SIZE: nix shells export SIZE=size (binutils)
 scenes=("$@")
 [ ${#scenes[@]} -eq 0 ] && scenes=(room mannequin street)
 
@@ -44,7 +44,7 @@ for s in "${scenes[@]}"; do
     rm -rf "$o/$name/heldout"  # stale frames would end up in the video
     python -m realtime_training.stream --data "out/synthetic/$s/render_dynamic" \
       --init-from "out/synthetic/$s/pretrain/splats.pt" --scale 0.5 --fps 10 \
-      --heldout tuning --variant crop --seed-points "$SEEDS" --seed-size "$SIZE" --carve \
+      --heldout tuning --variant crop --seed-points "$SEED_POINTS" --seed-size "$SEED_SIZE" --carve \
       --save-renders --out "$o/$name" "$@"
   }
   # lr 0: the optimizer changes nothing and the position noise (scaled by the lr) is 0;
