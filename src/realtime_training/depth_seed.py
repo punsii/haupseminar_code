@@ -40,14 +40,14 @@ def _reset_rows(splats, idx):
 
 @torch.no_grad()
 def seed(splats, n, gt_rgb, gt_depth, mask, pred_depth, pred_alpha, viewmats, Ks,
-         protect=None):
+         protect=None, size=1.0):
     """Place up to n Gaussians on foreground pixels the render does not explain.
 
     gt_rgb [C, H, W, 3] in 0..1, gt_depth [C, H, W] metres (0 = no surface), mask
     [C, H, W] (non-zero = foreground), pred_depth [C, H, W], pred_alpha [C, H, W(, 1)]:
     all for the same views and crop, matching viewmats [C, 4, 4] (world to camera) and
-    Ks [C, 3, 3]. protect: bool [N] of Gaussians that must not be reused. Returns the
-    indices written."""
+    Ks [C, 3, 3]. protect: bool [N] of Gaussians that must not be reused. size scales
+    every seed's radius (1 = half the sample spacing). Returns the indices written."""
     dev = gt_depth.device
     alpha = pred_alpha.reshape(gt_depth.shape)
     wrong = (alpha < ALPHA_MIN) | ((pred_depth - gt_depth).abs() > DEPTH_TOL * gt_depth)
@@ -68,7 +68,7 @@ def seed(splats, n, gt_rgb, gt_depth, mask, pred_depth, pred_alpha, viewmats, Ks
     pw = (torch.linalg.inv(viewmats)[c] @ pc[:, :, None])[:, :3, 0]
     # n samples over m candidate pixels: about sqrt(m / n) pixels apart; sigma half that
     spacing = (m / n) ** 0.5
-    sigma = (0.5 * spacing * z / fx).clamp_min(1e-4)
+    sigma = (0.5 * size * spacing * z / fx).clamp_min(1e-4)
 
     op = splats.params["opacities"].sigmoid()
     if protect is not None:

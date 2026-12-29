@@ -125,6 +125,9 @@ def parse_args(argv=None):
     p.add_argument("--seed-points", type=int, default=0, metavar="N",
                    help="per timestep, place up to N Gaussians on foreground pixels the "
                         "render does not explain yet, from the measured depth (0 = off)")
+    p.add_argument("--seed-size", type=float, default=1.0,
+                   help="seed radius factor; 1 = half the spacing between the sampled "
+                        "pixels, so neighbouring seeds just touch")
     p.add_argument("--carve", action="store_true",
                    help="per timestep, switch off Gaussians in front of the measured "
                         "depth near the foreground (trails, floaters)")
@@ -679,7 +682,8 @@ def main(argv=None):
                 if first_seed:  # after the first step, from that step's render
                     s0 = clock()
                     seeded = len(depth_seed.seed(splats, args.seed_points, gts, gds, gms,
-                                                 aux[0], aux[1], vms, Ks))
+                                                 aux[0], aux[1], vms, Ks,
+                                                 size=args.seed_size))
                     sync()
                     seed_s += clock() - s0
         optim = clock() - o0
@@ -759,7 +763,7 @@ def main(argv=None):
                 + (" + SSIM" if args.lambda_dssim > 0 else ""),
         "lambda_depth": lam_depth, "lambda_dssim": args.lambda_dssim,
         "min_steps": args.min_steps, "steps_per_frame": fixed,
-        "seed_points": args.seed_points, "carve": args.carve,
+        "seed_points": args.seed_points, "seed_size": args.seed_size, "carve": args.carve,
         "depth_seed": {k: getattr(depth_seed, k) for k in (
             "SEED_OPACITY", "DEPTH_TOL", "ALPHA_MIN", "CARVE_REL", "CARVE_ABS",
             "CARVE_WINDOW")},

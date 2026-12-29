@@ -135,6 +135,7 @@ Live trainer (`stream`):
 | `--heldout` | `heldout` | panning camera to render and score: `heldout` (cam3, reported) or `tuning` (cam4) |
 | `--static-reference` | off | no training: score the checkpoint as it is, same metrics |
 | `--seed-points` | `0` | per timestep, place up to N Gaussians on foreground pixels the render does not explain yet, back-projected from the measured depth; reuses the lowest-opacity Gaussians (`depth_seed.py`) |
+| `--seed-size` | `1` | seed radius factor; 1 = half the spacing between the sampled pixels |
 | `--carve` | off | per timestep, switch off Gaussians clearly in front of the measured depth near the current and recent foreground masks (trails, floaters) |
 | `--steps-per-frame` | `0` | diagnostic, not real time: exactly N steps per timestep, no clock or budget |
 | `--fps` | `24` | capture/output rate, budget = 1/fps; below the render's 30 fps each capture takes the nearest rendered frame |
