@@ -81,7 +81,7 @@ CSV_COLUMNS = ["timestep", "upload_ms", "n_steps", "step_ms", "optim_ms", "rende
                "total_ms", "crop_px", "heldout_psnr_db", "heldout_ssim",
                "heldout_psnr_fg_db", "heldout_ssim_fg", "heldout_psnr_bg_db",
                "heldout_ssim_bg", "heldout_fg_px", "n_gaussians", "heldout_azimuth_deg",
-               "carved", "seeded", "seed_ms"]
+               "carved", "seeded", "seed_ms", "expected_steps"]
 # CSV column of each score
 SCORE_COLUMN = {"psnr": "heldout_psnr_db", "ssim": "heldout_ssim",
                 "psnr_fg": "heldout_psnr_fg_db", "ssim_fg": "heldout_ssim_fg",
@@ -118,6 +118,10 @@ def parse_args(argv=None):
     p.add_argument("--means-lr-mult", type=float, default=1.0,
                    help="extra multiplier on the position learning rate (also scales the "
                         "MCMC position noise)")
+    p.add_argument("--lr-decay", type=float, default=1.0,
+                   help="learning-rate schedule within each timestep: the first step uses "
+                        "the full rate (--lr-mult), later steps decay exponentially to this "
+                        "factor of it at the last expected step (1 = constant)")
     p.add_argument("--noise-lr", type=float, default=5e5, help="MCMC position noise factor")
     p.add_argument("--lambda-depth", type=float, default=0.1,
                    help="weight of the depth L1 term (metres) in the live loss; 0 = colour "
@@ -566,6 +570,8 @@ def main(argv=None):
                          budget)
         return
 
+    base_lr = {k: o.param_groups[0]["lr"] for k, o in splats.opts.items()}
+
     def train_step(step, gts, gdepth, vms, Ks, w, h, want_depth=False):
         loss, vis, aux = live_loss(splats, live, vms, Ks, w, h, gts, gdepth,
                                    args.lambda_dssim, lam_depth, want_depth)
@@ -661,6 +667,14 @@ def main(argv=None):
                                                     gt, gdepth, mask)
 
         step_times = []
+        # Steps this timestep is expected to get, for the within-timestep lr schedule: the
+        # fixed count, or what the budget left after upload and held-out render buys at
+        # the current step estimate (the loop's own stopping rule).
+        if fixed:
+            n_exp = fixed
+        else:
+            n_exp = max(1, int((budget - (clock() - it0) - est_render.value())
+                               / est_step.value()))
         if views:
             while True:
                 refine = live.is_refine_step(step)
@@ -672,6 +686,11 @@ def main(argv=None):
                         and clock() - it0 + est + est_render.value() > budget):
                     break
                 first_seed = args.seed_points > 0 and not step_times
+                if args.lr_decay != 1.0:
+                    i = min(len(step_times), n_exp - 1)
+                    f = args.lr_decay ** (i / (n_exp - 1)) if n_exp > 1 else 1.0
+                    for name, o in splats.opts.items():
+                        o.param_groups[0]["lr"] = base_lr[name] * f
                 s0 = clock()
                 aux = train_step(step, gts, gds, vms, Ks, w, h, want_depth=first_seed)
                 sync()
@@ -712,6 +731,7 @@ def main(argv=None):
             "n_gaussians": splats.n,
             "heldout_azimuth_deg": seq.heldout_azimuth[t],
             "carved": carved, "seeded": seeded, "seed_ms": seed_s * 1e3,
+            "expected_steps": n_exp,
         })
     wall = clock() - start
     memory = peak_memory()  # training loop incl. the held-out renders kept for scoring
@@ -752,8 +772,9 @@ def main(argv=None):
             if args.variant == "crop" else "none (whole image)"),
         "init_gaussians": n_init, "final_gaussians": splats.n, "cap_max": cap_max,
         "extent": splats.extent,
-        "learning_rates": {k: o.param_groups[0]["lr"] for k, o in splats.opts.items()},
+        "learning_rates": base_lr,
         "lr_mult": args.lr_mult, "means_lr_mult": args.means_lr_mult,
+        "lr_decay": args.lr_decay,
         "optimizer": "gsplat SelectiveAdam (visible Gaussians only), state reset at load",
         "densification": {"kind": "LiveMCMC (visible Gaussians only)",
                           "refine_every": args.refine_every, "noise_lr": args.noise_lr,
