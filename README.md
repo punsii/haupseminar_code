@@ -44,7 +44,9 @@ src/realtime_training/   trainers
   metrics.py             PSNR, SSIM, photometric loss
   train.py               offline training
   stream.py              live training
+  depth_seed.py          live training: depth seeding and clearing of the moving object
   summarize.py           tables over live runs: median [min-max] over repetitions
+  collect.py             every run under results/ -> results/runs.csv
   synthetic.py           synthetic experiment: generate, render, pre-train
   synth_to_colmap.py     synthetic render -> COLMAP text layout, points from depth
 src/data_generator/      synthetic multi-view generator with exact ground truth
@@ -59,6 +61,8 @@ tune.sh                  hyperparameter grid on the tuning camera
 sweep.sh                 Gaussian-count and resolution sweeps
 live_training.sh         final live runs + static references
 render_comparison.sh     held-out comparison videos
+test_scripts/            test rounds and the parameter sweep (sweep_seed.sh)
+results/                 kept live-training results; results/README.md explains them
 ```
 
 All gsplat calls are confined to `model.py` and `strategies.py`.
@@ -136,7 +140,9 @@ Live trainer (`stream`):
 | `--static-reference` | off | no training: score the checkpoint as it is, same metrics |
 | `--seed-points` | `0` | per timestep, place up to N Gaussians on foreground pixels the render does not explain yet, back-projected from the measured depth; reuses the lowest-opacity Gaussians (`depth_seed.py`) |
 | `--lr-decay` | `1` | lr schedule within each timestep: full rate on the first step, exponential decay to this factor at the last expected step (from the budget, or `--steps-per-frame`) |
-| `--seed-size` | `1` | seed radius factor; 1 = half the spacing between the sampled pixels |
+| `--seed-min-px` | `2` | smallest seed radius (Gaussian standard deviation), pixels of the training image |
+| `--seed-max-px` | `20` | largest seed radius, pixels of the training image |
+| `--seed-alpha` | `2` | seed radii follow p(r) ∝ r^-alpha between min and max: 0 uniform, 1 log-uniform, larger = more small seeds |
 | `--carve` | off | per timestep, switch off Gaussians clearly in front of the measured depth near the current and recent foreground masks (trails, floaters) |
 | `--steps-per-frame` | `0` | diagnostic, not real time: exactly N steps per timestep, no clock or budget |
 | `--fps` | `24` | capture/output rate, budget = 1/fps; below the render's 30 fps each capture takes the nearest rendered frame |

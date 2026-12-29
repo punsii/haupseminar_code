@@ -129,9 +129,13 @@ def parse_args(argv=None):
     p.add_argument("--seed-points", type=int, default=0, metavar="N",
                    help="per timestep, place up to N Gaussians on foreground pixels the "
                         "render does not explain yet, from the measured depth (0 = off)")
-    p.add_argument("--seed-size", type=float, default=1.0,
-                   help="seed radius factor; 1 = half the spacing between the sampled "
-                        "pixels, so neighbouring seeds just touch")
+    p.add_argument("--seed-min-px", type=float, default=2.0,
+                   help="smallest seed radius, in pixels of the training image")
+    p.add_argument("--seed-max-px", type=float, default=20.0,
+                   help="largest seed radius, in pixels of the training image")
+    p.add_argument("--seed-alpha", type=float, default=2.0,
+                   help="seed radii follow p(r) ~ r^-alpha between min and max: 0 uniform, "
+                        "1 log-uniform, larger = more small seeds")
     p.add_argument("--carve", action="store_true",
                    help="per timestep, switch off Gaussians in front of the measured "
                         "depth near the foreground (trails, floaters)")
@@ -204,7 +208,17 @@ def environment():
             capture_output=True, text=True, timeout=10).stdout.split("\n")[0].strip()
     except (OSError, subprocess.SubprocessError):
         driver = ""
-    return {"gpu": torch.cuda.get_device_name(), "driver": driver or "unknown",
+    root = os.path.dirname(os.path.abspath(__file__))
+    try:
+        commit = subprocess.run(["git", "-C", root, "rev-parse", "HEAD"], capture_output=True,
+                                text=True, timeout=10).stdout.strip()
+        dirty = bool(subprocess.run(["git", "-C", root, "status", "--porcelain", "--",
+                                     "../../src"], capture_output=True, text=True,
+                                    timeout=10).stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        commit, dirty = "", False
+    return {"git_commit": commit or "unknown", "git_dirty": dirty,
+            "gpu": torch.cuda.get_device_name(), "driver": driver or "unknown",
             "cuda": torch.version.cuda, "torch": torch.__version__,
             "gsplat": getattr(gsplat, "__version__", "unknown")}
 
@@ -702,7 +716,9 @@ def main(argv=None):
                     s0 = clock()
                     seeded = len(depth_seed.seed(splats, args.seed_points, gts, gds, gms,
                                                  aux[0], aux[1], vms, Ks,
-                                                 size=args.seed_size))
+                                                 min_px=args.seed_min_px,
+                                                 max_px=args.seed_max_px,
+                                                 alpha=args.seed_alpha))
                     sync()
                     seed_s += clock() - s0
         optim = clock() - o0
@@ -784,7 +800,8 @@ def main(argv=None):
                 + (" + SSIM" if args.lambda_dssim > 0 else ""),
         "lambda_depth": lam_depth, "lambda_dssim": args.lambda_dssim,
         "min_steps": args.min_steps, "steps_per_frame": fixed,
-        "seed_points": args.seed_points, "seed_size": args.seed_size, "carve": args.carve,
+        "seed_points": args.seed_points, "seed_min_px": args.seed_min_px,
+        "seed_max_px": args.seed_max_px, "seed_alpha": args.seed_alpha, "carve": args.carve,
         "depth_seed": {k: getattr(depth_seed, k) for k in (
             "SEED_OPACITY", "DEPTH_TOL", "ALPHA_MIN", "CARVE_REL", "CARVE_ABS",
             "CARVE_WINDOW")},

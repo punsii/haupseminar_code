@@ -7,20 +7,21 @@
 #   3  + splatting training, constant learning rate x 0.3
 #   4  + splatting training, learning rate x 1 on each timestep's first step, decaying
 #      exponentially to x 0.1 at its last expected step (--lr-decay 0.1)
-# All real time at 10 fps, masked variant, large seeds: 1500 per timestep at 6x the
-# radius (last round: 8x).
+# All real time at 10 fps, masked variant, 1500 seeds per timestep with radii 2-20 px
+# from a power law with alpha 2 (results/README.md).
 # Run on the desktop from the repo root:  bash test_scripts/video_seed.sh [scene ...]
 #   (default: room mannequin street; ~7 min per scene)
-# SEED_POINTS=3000 SEED_SIZE=4 bash test_scripts/video_seed.sh room   other seed settings
+# SEED_POINTS=3000 SEED_MAX_PX=30 SEED_ALPHA=1 bash test_scripts/video_seed.sh room
 # Result: out/<scene>/video_seed/side_by_side.webm per scene, and
-# out/video_seed_summary.md. Please copy back the out/<scene>/video_seed folders without
-# splats.pt, and the summary.
+# out/video_seed_summary.md.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export PYTHONWARNINGS="${PYTHONWARNINGS:-ignore:TORCH_CUDA_ARCH_LIST}"
 
 SEED_POINTS=${SEED_POINTS:-1500}
-SEED_SIZE=${SEED_SIZE:-6}  # not SIZE: nix shells export SIZE=size (binutils)
+SEED_MIN_PX=${SEED_MIN_PX:-2}
+SEED_MAX_PX=${SEED_MAX_PX:-20}
+SEED_ALPHA=${SEED_ALPHA:-2}
 scenes=("$@")
 [ ${#scenes[@]} -eq 0 ] && scenes=(room mannequin street)
 
@@ -45,7 +46,8 @@ for s in "${scenes[@]}"; do
     echo "=== $s: $name ==="
     python -m realtime_training.stream --data "out/synthetic/$s/render_dynamic" \
       --init-from "out/synthetic/$s/pretrain/splats.pt" --scale 0.5 --fps 10 \
-      --heldout tuning --variant crop --seed-points "$SEED_POINTS" --seed-size "$SEED_SIZE" \
+      --heldout tuning --variant crop --seed-points "$SEED_POINTS" \
+      --seed-min-px "$SEED_MIN_PX" --seed-max-px "$SEED_MAX_PX" --seed-alpha "$SEED_ALPHA" \
       --carve --save-renders --out "$o/$name" "$@"
   }
   # lr 0: the optimizer changes nothing and the position noise (scaled by the lr) is 0;

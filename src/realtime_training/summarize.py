@@ -11,7 +11,7 @@ Cells are `median [min-max]` over the group's repetitions; a group of one shows 
 value. Quality is the held-out camera's mean over the final tenth of the sequence (whole
 image, foreground, background). `fg all` is the foreground mean over every processed
 timestep where the object is in view, for scenes where it leaves the view before the
-final tenth. Static references have no timing and leave those cells empty.
+final tenth. `SSIM fg all` is the lead measure for tuning (results/README.md). Static references have no timing and leave those cells empty.
 """
 import argparse
 import glob
@@ -34,6 +34,7 @@ COLUMNS = [
     ("PSNR bg", "final_decile_psnr_bg", "{:.2f}"),
     ("SSIM fg", "final_decile_ssim_fg", "{:.3f}"),
     ("SSIM bg", "final_decile_ssim_bg", "{:.3f}"),
+    ("SSIM fg all", "mean_ssim_fg", "{:.3f}"),
     ("PSNR fg all", "mean_psnr_fg", "{:.2f}"),
     ("mem MiB", "peak_reserved_mib", "{:.0f}"),
 ]
