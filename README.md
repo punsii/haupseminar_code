@@ -61,7 +61,8 @@ tune.sh                  hyperparameter grid on the tuning camera
 sweep.sh                 Gaussian-count and resolution sweeps
 live_training.sh         final live runs + static references
 render_comparison.sh     held-out comparison videos
-test_scripts/            test rounds and the parameter sweep (sweep_seed.sh)
+test_scripts/            test rounds, the parameter sweep (sweep_seed.sh), the last tuning
+                         grid (grid_seed.sh) and the reported resolution x fps runs (resfps.sh)
 results/                 kept live-training results; results/README.md explains them
 ```
 
